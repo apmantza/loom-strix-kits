@@ -126,6 +126,7 @@ func.def inline @g_gdn_span(%metadata: buffer, %spans: index, %span: index) -> (
 
 def gdn_kernels(cfg, eps):
     G = gdn_geometry(cfg)
+    c11s = chunk11_shape()   # validated on every build: GDN_CHUNK11_CN without the chunk kernel stops it
     HK, HV, DK, DV, K, C, VD = G["HK"], G["HV"], G["DK"], G["DV"], G["K"], G["C"], G["VD"]
     CB = int(os.environ.get("GDN_CB", str((C + 255) // 256)))  # channel blocks per token/span (1 = original serial grid)
     NG = len(cfg["recurrent_layers"])
@@ -524,7 +525,7 @@ kernel.def export("g_gdn_recurrence") @g_gdn_recurrence(%spans: index) {{
             # g_gdn_recurrence's "short" class)
             from gen_gdn_chunk import chunk_kernel, SPAN_MIN
             assert SPAN_MIN == PF_SPAN, (SPAN_MIN, PF_SPAN)
-            ck = chunk_kernel(G, NG, LB, guard_open, guard_close, target=False, arch="gfx11")
+            ck = chunk_kernel(G, NG, LB, guard_open, guard_close, target=False, arch="gfx11", **c11s)
             assert ck.count('export("g_gdn_chunk_rdna4") @g_gdn_chunk_rdna4(') == 1
             T.append(ck.replace("g_gdn_chunk_rdna4", "g_gdn_recurrence_pf"))
         elif recurrence_pf(G):
@@ -1291,6 +1292,19 @@ def recurrence_pf(G):
     """True when prefill epochs launch g_gdn_recurrence_pf (the 8 x 4 split) beside the decode form g_gdn_recurrence."""
     RL = _row_lanes(G["DK"], G["DV"])
     return bool(RL) and "GDN_ROW_LANES" not in os.environ and RL != (8, 4) and _row_fits(G["DK"], G["DV"], 8, 4)
+
+
+def chunk11_shape():
+    """GDN_CHUNK11_CN (HRX-like E644, with GDN_CHUNK11=1; a test fixture until its served A/B lands): unset or 32 = E160's kernel; 16 =
+    16-token chunks with the kb-outer K S / Q S order (loom-skills d630a7c 'CN 16 + kbo': 196-200 VGPRs and 26 KB LDS, so 3
+    workgroups per WGP and the 48 heads in one round). It rounds differently from CN 32 (other chunk boundaries). Any other value, or
+    the switch without GDN_CHUNK11=1, stops the build."""
+    v = os.environ.get("GDN_CHUNK11_CN", "")
+    if v in ("", "32"):
+        return {}
+    assert v == "16", f"GDN_CHUNK11_CN={v!r}: 16 or 32"
+    assert os.environ.get("GDN_CHUNK11", "0") == "1", "GDN_CHUNK11_CN=16 needs GDN_CHUNK11=1"
+    return {"cn": 16, "kbo": True}
 
 
 def chunk_mode(G):
