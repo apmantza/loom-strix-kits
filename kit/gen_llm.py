@@ -6471,6 +6471,8 @@ if __name__ == "__main__":
     assert not (epi_fuse.ON and (POST_NORM or MOE)), "EPI_FUSE: the x-only norm assumes no post-norm and no MoE"
     text = epi_fuse.apply(text, _acc_m256)
     text = pf16_pad.apply(text)   # PF16_PAD (HRX-like E167); unset: unchanged
+    if os.environ.get("FLASH2_KV8_KVSEL", "1") != "1" and not (KV8 and os.environ.get("FLASH2_PF11", "0") == "1"):
+        sys.exit("FLASH2_KV8_KVSEL is set but kv8_late does not run (it needs KV8=1 and FLASH2_PF11=1)")
     if KV8:
         text = kv8_readers(text)
         if os.environ.get("FLASH2_PF11", "0") == "1":   # the prefill flash loop carries K(kt+1): keep its KV8 loads in flight
