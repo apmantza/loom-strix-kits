@@ -4920,6 +4920,70 @@ if True:   # coverage: a case for every kernel the package launches
   check.return
 }}
 """)
+    # SWMIX_EPI (gen_llm.lin_up_silu, HRX-like static-1127/swmix): g_mv_<fmt>_k<K>_silu[_t<TG>]_q8 is the up matvec of a mixed-format
+    # FFN whose store writes silu(gate) * up over the gate rows. Recurrence it guards: a fused epilogue that rounds differently from
+    # the switch-off chain (gate matvec, up matvec, g_silu_mul), which changes served tokens. @swmix_<kernel>: on a layer whose up has
+    # the kernel's format and whose gate differs, the gate rows (the gate's own int8 kernel) through the fused up kernel must equal
+    # the switch-off chain bit for bit (atol 0), at the kernel's token count and, for 4+ token kernels, one below it (dead tokens).
+    _SWM = re.compile(r"^g_mv_(?P<fmt>[a-z0-9_]+?)_k(?P<K>\d+)_silu(?:_t(?P<tg>\d+))?_q8(?:_r(?P<R>\d+))?$")
+    _swrng = np.random.default_rng(1127)
+    _swk = sorted(k for k in pkg_launched() if _SWM.match(k))
+    _swsaved = set()
+    def _swpick(_k):
+        """(layer, gate tensor, up tensor, rows n, K, tokens, gate kernel, plain up kernel) of fused up kernel _k (gen_llm.mv_name's rule)."""
+        _m = _SWM.match(_k); fu, K, tg = _m["fmt"], int(_m["K"]), int(_m["tg"] or 1)
+        li = next((i for i in range(cfg["layers"]) if f"blk.{i}.ffn_up.weight" in T and f"blk.{i}.ffn_gate.weight" in T
+                   and T[f"blk.{i}.ffn_up.weight"].tensor_type.name.lower() == fu and int(T[f"blk.{i}.ffn_up.weight"].shape[0]) == K
+                   and T[f"blk.{i}.ffn_gate.weight"].tensor_type.name.lower() not in (fu,) + tuple(SPLIT)
+                   and T[f"blk.{i}.ffn_gate.weight"].tensor_type.name.lower() in IQ_FMTS), None)
+        assert li is not None, f"swmix: no mixed-format layer with a {fu} up of K={K} for {_k}"
+        gn, un = f"blk.{li}.ffn_gate.weight", f"blk.{li}.ffn_up.weight"
+        fg, n = T[gn].tensor_type.name.lower(), int(T[un].shape[1])
+        def nm(f, sfx):   # gen_llm.mv_name for an int8 kernel: rows from iq_r with the single-weight rule
+            R = iq_r(n, K, tg, False)
+            return f"g_mv_{f}_k{K}{sfx}" + (f"_t{tg}" if tg > 1 else "") + "_q8" + (f"_r{R}" if R != 16 else "")
+        kg, ku = nm(fg, ""), nm(fu, "")
+        assert nm(fu, "_silu") == _k, f"swmix: {_k} is not the rows rule's name ({nm(fu, '_silu')})"
+        assert {kg, ku} <= set(kt_defined() or {kg, ku}), f"swmix: the reference kernels {kg} / {ku} are not in the package"
+        return li, gn, un, n, K, tg, kg, ku
+    def _swmix(_k, li, gn, un, n, K, tg, kg, ku):
+        global _helpers
+        if "@kt_g_silu_mul(" not in _helpers:
+            _hc = ktest_variants.width_copy(_lib, "g_silu_mul", n)
+            assert _hc, "swmix: no kt_ copy of g_silu_mul"
+            _helpers += _hc; cases.append(_hc)
+        if li not in _swsaved:
+            save(f"swm_g{li}", raw(gn)); save(f"swm_u{li}", raw(un)); _swsaved.add(li)
+        gt, ut = ty(raw(gn)), ty(raw(un))
+        for t in sorted({tg, tg - 1} - {0}) if tg >= 4 else [tg]:
+            tag = f"swm_{_k}_{t}"
+            save(tag + "_x", _swrng.standard_normal((t, K)).astype(np.float32))
+            wsig = lambda wt: f"[index, index](index, index, i32, tensor<{t}x{2 * K}xi8>, {wt}, tensor<{t}x{n}xf32>)"
+            cases.append(f"""check.case public @swmix_{_k}{'' if t == tg else '_dead'} {{
+  %n = check.literal value({n}) : index
+  %t = check.literal value({t}) : index
+  %k = check.literal value({K}) : index
+  %acc = check.literal value(0) : i32
+  %wg = check.file.read.npy path("swm_g{li}{KS}.npy") : {gt}
+  %wu = check.file.read.npy path("swm_u{li}{KS}.npy") : {ut}
+  %x = check.file.read.npy path("{tag}_x{KS}.npy") : tensor<{t}x{K}xf32>
+  %xq = check.generate.fill value(0) : tensor<{t}x{2 * K}xi8>
+  %f = check.generate.fill value(0.0) : tensor<{t}x{n}xf32>
+  %u = check.generate.fill value(0.0) : tensor<{t}x{n}xf32>
+  %f2 = check.generate.fill value(0.0) : tensor<{t}x{n}xf32>
+  kernel.launch @g_quant_q8[%t, %k](%t, %k, %x, %xq) : [index, index](index, index, tensor<{t}x{K}xf32>, tensor<{t}x{2 * K}xi8>)
+  kernel.launch @{kg}[%n, %t](%n, %t, %acc, %xq, %wg, %f) : {wsig(gt)}
+  kernel.launch @{ku}[%n, %t](%n, %t, %acc, %xq, %wu, %u) : {wsig(ut)}
+  kernel.launch @kt_g_silu_mul[%t](%t, %n, %f, %u) : [index](index, index, tensor<{t}x{n}xf32>, tensor<{t}x{n}xf32>)
+  kernel.launch @{kg}[%n, %t](%n, %t, %acc, %xq, %wg, %f2) : {wsig(gt)}
+  kernel.launch @{_k}[%n, %t](%n, %t, %acc, %xq, %wu, %f2) : {wsig(ut)}
+  check.expect.close actual(%f2) expected(%f) atol(0.0) rtol(0.0) nan(different) : tensor<{t}x{n}xf32>
+  check.return
+}}
+""")
+    for _k in _swk:
+        _sp = _swpick(_k)
+        kt_section((_k, _sp[6], _sp[7], "g_quant_q8", "g_silu_mul"), lambda: _swmix(_k, *_sp))
     cases += ktest_variants.listed_cases(real_cases(), _lib, pkg_launched() - cases_launched(), save, KS)
     cases += ktest_variants.clones(real_cases(), _lib + _helpers, pkg_launched() - cases_launched(), save, KS, lambda f: np.load(os.path.join(out, f)))
     for _k in sorted(pkg_launched() - cases_launched()):
