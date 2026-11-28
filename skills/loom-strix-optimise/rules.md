@@ -45,7 +45,9 @@ What each kernel class was bound by here, and the number to watch (one model, Qw
 transactions a tile waits on: distinct cache lines, extra address streams, loads whose address depends on another load
 (page-table lookups), and waits the compiler inserts. Corollaries seen here:
 - Halving bytes does not help (E75: 8-bit KV halved K/V bytes; decode and prefill attention got no faster).
-- Cutting instructions does not help (E77: two thirds of the extra dequant VALU removed; prefill time unchanged).
+- Cutting instructions did not help there (E77: two thirds of the extra dequant VALU removed; prefill time unchanged). It is not a
+  law of the bound class: dropping two staging selects from the same latency-bound flash2 loop served -1.68 % (HRX-like E774, where
+  a model built on this line predicted a tie, E720). Price an instruction cut by its ablation or served A/B, not by the label.
 - Adding a second, scattered stream hurts, and can cost as much as everything else saved (E80): in 8-bit KV prefill
   attention the per-key scale reads, one cache line per key, were the whole penalty: 82.0 s with them, 66.9 s with a
   constant scale, f16 67.2 s at 81.4k, while halving the code bytes and cutting two thirds of the dequant VALU had
@@ -250,7 +252,13 @@ more bytes than Strata's' after checking only Strata's file; our generator's doc
 - An isolated kernel A/B is a hypothesis until the harness reproduces the live kernel's served time at the served shape (same
   kernel timed both ways). A flash2 trim measured 0.93-0.96 in isolation at every chunk and context, and 1.039 served in every
   decile of an 81k prefill (HRX-like E313 / E316); scattered pages explained part of it. A candidate goes forward on the served
-  events A/B (device time per lane) only.
+  events A/B (device time per lane) only. The rule cuts both ways: an unreproduced harness neither confirms nor refutes, so a
+  loss or tie in it parks nothing (HRX-like E742 refuted a matvec redesign on a harness that ran at 1.38 GHz, E783).
+- A harness that waits for the GPU after every launch times it below the served clock: tiny launches leave the GPU idle
+  between them, so it never ramps (HRX-like: busy >= 50 % in 0 % of telemetry samples, 0.8-1.4 GHz vs the served 2.17, on every
+  harness run that missed its served time; 35-45 % on the ones that matched; E487 / E783, a hypothesis until a queued-launch
+  run reproduces the served time). Record GPU busy and clock beside every harness run and refuse a verdict from a run that was
+  mostly idle.
 - Time kernels at the power level the server runs at (auto), never at profile_standard (the level for counters): at
   profile_standard decode matvecs turned compute-bound and two rewrites looked 2x faster (54 -> 102 GB/s); at auto both ran
   at 196-211 GB/s and the gain was 3-8 %, which is what serving showed. Before a harness figure feeds a decision, check that it
