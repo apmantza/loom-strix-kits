@@ -254,11 +254,15 @@ more bytes than Strata's' after checking only Strata's file; our generator's doc
   decile of an 81k prefill (HRX-like E313 / E316); scattered pages explained part of it. A candidate goes forward on the served
   events A/B (device time per lane) only. The rule cuts both ways: an unreproduced harness neither confirms nor refutes, so a
   loss or tie in it parks nothing (HRX-like E742 refuted a matvec redesign on a harness that ran at 1.38 GHz, E783).
-- A harness that waits for the GPU after every launch times it below the served clock: tiny launches leave the GPU idle
-  between them, so it never ramps (HRX-like: busy >= 50 % in 0 % of telemetry samples, 0.8-1.4 GHz vs the served 2.17, on every
-  harness run that missed its served time; 35-45 % on the ones that matched; E487 / E783, a hypothesis until a queued-launch
-  run reproduces the served time). Record GPU busy and clock beside every harness run and refuse a verdict from a run that was
-  mostly idle.
+- **Time the image the server launches, on its arena, before blaming the harness.** loom-serve launches site-specialised images
+  that bake launch constants in (the pool size among them: the served vsplit addresses a 262,144-slot arena with a fixed layer
+  stride and reads no pool argument); the generic compile is a different kernel. Identify the served image per call site from a
+  served profile's code-object records (the dispatches name their executable), dump it from the live process, and feed it inputs
+  at the served layout. HRX-like E791 / E794: the compile on an 81,472-slot arena read 1.21x served for vsplit; live's own image on a
+  262,144-slot arena read 1.02x queued and 1.00x with a host sync after every launch. The low clock a per-launch-sync harness shows
+  (0.8-1.4 GHz, E487) was not that kernel's gap. A queued single-kernel loop at auto is not held by the power cap the whole model
+  hits: it ran 2.6-2.9 GHz against the served 2.17, so gate a harness run on busy >= 50 % and a clock at or above the served
+  one, and report cycles beside wall time; a compute-bound kernel's wall time then reads faster than served.
 - Time kernels at the power level the server runs at (auto), never at profile_standard (the level for counters): at
   profile_standard decode matvecs turned compute-bound and two rewrites looked 2x faster (54 -> 102 GB/s); at auto both ran
   at 196-211 GB/s and the gain was 3-8 %, which is what serving showed. Before a harness figure feeds a decision, check that it
