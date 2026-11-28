@@ -128,9 +128,7 @@ for tag in tags:
     print(f"environment changed before {tag}:" if d[-1] == "exit 1" else f"environment not comparable before {tag}:")
     print("\n".join("  " + l for l in d[:-1]) or "  (no output)")
     keys = [l.split(": ", 1)[0] for l in d[:-1]] if d[-1] == "exit 1" else (d[:-1] or [d[-1]])
-    # kit_commit alone is reported, not distrusted (E438): the packages' model.json hashes are the bench's identity, and a commit to the kit
-    # during a bench (q166, 11-24) changes no package being benched
-    if d[-1] == 'exit 1' and set(keys) <= {'kit_commit'}: continue
+    # kit_commit alone exits 0 in env_block --diff (INFO; E438, E773): the run's code identity is kit_run
     untrusted.append(f"environment {'changed' if d[-1] == 'exit 1' else 'not comparable'} before {tag}: {', '.join(keys)}")
 # the verdict (E374): CI excludes 1.0 AND the ratio is beyond the A/A floor
 def judge(key):

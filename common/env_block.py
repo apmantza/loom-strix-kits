@@ -9,6 +9,9 @@ Keys, in this order (a value that cannot be read is `unknown`, a setting that is
   rocm                        $ROCM_SDK/.info/version (else /opt/rocm/.info/version)
   loom                        the *loom*.dist-info versions in $VENV (the venv loom-serve runs from)
   kit_commit                  git rev-parse --short HEAD of the kit repository, '-dirty' when a tracked file is modified
+                              (reported by --diff, never counted: a text commit during a run changes nothing it executes, E773)
+  kit_run                     the code a run executes: HEAD's tree ids of common/ and kits/, each '-dirty' when a tracked file
+                              under it is modified (generators in kit/ are build-time: a package's program_sha256 covers them)
   pkg.<name>.model_json_sha256, .program_sha256, .cmd   per --pkg: model.json's sha256, one over program/*.loom, its build line
   gpu_perf_level, gpu_power_profile, gpu_power_cap_w, platform_profile   the GPU / platform power settings sysfs exposes
   device_file                 --device FILE[:PROFILE]: its name, the profile (else its default_profile) and a sha256 prefix
@@ -16,7 +19,8 @@ Keys, in this order (a value that cannot be read is `unknown`, a setting that is
   python, kit_python          the interpreter running this tool, and $PYTHON's (the one the bench tools run under)
 usage: env_block.py [--root DIR] [--kit DIR] [--pkg PKG ...] [--device FILE[:PROFILE]]    print the block (exit 0)
        env_block.py --diff A B    the keys whose values differ between two saved blocks (a key missing from one side differs);
-                                  exit 0 when none, 1 when any, 2 when a block is unreadable or empty (fails closed)
+                                  exit 0 when none, 1 when any, 2 when a block is unreadable or empty (fails closed); keys in
+                                  INFO (kit_commit) are printed when they differ but never set the exit status
 --root: the directory that holds proc/, sys/ and var/lib/dpkg/ (default /; a test points it at a fake tree).
 --kit: the kit repository (default: the one holding this file)."""
 import glob
@@ -133,6 +137,24 @@ def kit_commit(kit):
     return head + ("-dirty" if git(kit, "status", "--porcelain", "--untracked-files=no") else "")
 
 
+RUN_DIRS = ("common", "kits")   # what a bench or profile executes from the kit at run time
+INFO = {"kit_commit"}            # reported by --diff, never counted (E773)
+
+
+def kit_run(kit):
+    git(kit, "rev-parse", "HEAD")   # not a repository: unknown (guard), never 'none'
+    out = []
+    for d in RUN_DIRS:
+        try:
+            tree = git(kit, "rev-parse", "--short", f"HEAD:{d}")
+        except subprocess.CalledProcessError:
+            out.append(f"{d}:none")
+            continue
+        dirty = git(kit, "status", "--porcelain", "--untracked-files=no", "--", d)
+        out.append(f"{d}:{tree}" + ("-dirty" if dirty else ""))
+    return " ".join(out)
+
+
 def sha256(p):
     h = hashlib.sha256()
     with open(p, "rb") as f:
@@ -218,7 +240,8 @@ def collect(root="/", kit=None, pkgs=(), device=None):
     rows += gpu_firmware(dev)
     rows += packages(root)
     rows += [("rocm", guard(rocm, root)), ("loom", guard(loom)),
-             ("kit_commit", guard(kit_commit, kit or os.path.dirname(HERE)))]
+             ("kit_commit", guard(kit_commit, kit or os.path.dirname(HERE))),
+             ("kit_run", guard(kit_run, kit or os.path.dirname(HERE)))]
     rows += pkg_lines(pkgs)
     rows += power(root, dev)
     rows += [("device_file", guard(device_file, device)),
@@ -262,7 +285,7 @@ def main(argv):
         d = diff(a, b)
         for k, x, y in d:
             print(f"{k}: {'<absent>' if x is None else x} -> {'<absent>' if y is None else y}")
-        return 1 if d else 0
+        return 1 if any(k not in INFO for k, _, _ in d) else 0
     root, kit, pkgs, device = "/", None, [], None
     i = 0
     while i < len(argv):

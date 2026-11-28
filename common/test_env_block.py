@@ -162,6 +162,25 @@ with tempfile.TemporaryDirectory() as t:
     # a line that is not `key: value` (a traceback, a wrapped value) is part of the block, never skipped as a match
     case("diff: a line that is not key: value differs", rc == 1 and "garbage line" in o)
     # a collection that crashed leaves an empty file: two empty blocks must not read as a match
+    # HRX-like E773: a commit that changed only skills/ text (c430d27) between two runs of one events_ab voided q220 (UNTRUSTED);
+    # the run's identity is the code it executes (common/, kits/), so a text commit is reported and a code commit still differs
+    g = ["git", "-C", kit, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+    put(kit, "a.txt", "a\n"); put(kit, "common/tool.py", "x = 1\n"); put(kit, "kits/m/lanes.json", "{}\n"); put(kit, "skills/r.md", "r\n")
+    subprocess.run(g + ["add", "-A"], check=True); subprocess.run(g + ["commit", "-qm", "base"], check=True)
+    def snap(n):
+        rc, o, _ = run(*args, env=env); put(t, n, o); return os.path.join(t, n)
+    K0 = snap("K0.txt")
+    put(kit, "skills/r.md", "r2\n"); subprocess.run(g + ["commit", "-qam", "text"], check=True)
+    K1 = snap("K1.txt")
+    rc, o, _ = run("--diff", K0, K1)
+    case("diff: a commit of skills/ text only exits 0 (kit_commit reported, kit_run equal; E773)",
+         rc == 0 and "kit_commit:" in o and "kit_run" not in o)
+    put(kit, "common/tool.py", "x = 2\n"); subprocess.run(g + ["commit", "-qam", "code"], check=True)
+    rc, o, _ = run("--diff", K1, snap("K2.txt"))
+    case("diff: a commit to common/ exits 1 and names kit_run", rc == 1 and "kit_run:" in o)
+    put(kit, "kits/m/lanes.json", "{\"a\": 1}\n")
+    rc, o, _ = run("--diff", K1, snap("K3.txt"))
+    case("diff: an uncommitted edit under kits/ exits 1 (kit_run '-dirty')", rc == 1 and "kit_run:" in o and "-dirty" in o.split("kit_run:", 1)[1].splitlines()[0])
     rc, o, _ = run("--diff", E, E)
     case("diff: an empty block fails closed (exit 2)", rc == 2)
     rc, o, _ = run("--diff", A, os.path.join(t, "missing.txt"))
