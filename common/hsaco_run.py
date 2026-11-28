@@ -512,7 +512,7 @@ def measure(dev, fns, meta, alias, scalars, bufspec, host, rot, copies, compare=
     when COPIES > 1 (rotation_plan(producer=True)), else copy 0, the buffers they just wrote.
     MODE 'sync': the host waits after every timed launch (dev.timed). 'queued': each round enqueues pre..., event, target, event with
     no host sync; one sync per SYNC_EVERY rounds, after which that ring of event pairs is read; result['warmup_s'] is the wall time of
-    the warm-up rounds."""
+    the warm-up rounds. result['loop_wall']: [start, end] of the timed rounds in epoch seconds (the telemetry samples to read)."""
     arm_host = arm_host or {}
     if mode not in ("sync", "queued"):
         sys.exit(f"timing mode {mode!r}: sync or queued")
@@ -578,9 +578,11 @@ def measure(dev, fns, meta, alias, scalars, bufspec, host, rot, copies, compare=
             lines.append(f"compare {name}: all {len(tcopies)} copies equal, every object")
     times = {lab: [] for lab, _ in fns}
     order = {lab: [] for lab, _ in fns}
-    j, warmup_s = 0, None
+    j, warmup_s, loop_wall = 0, None, [None, None]
     if mode == "sync":
         for r in range(-warmup, reps):                     # interleaved: every object once per round, each launch the next copy
+            if r == 0:
+                loop_wall[0] = time.time()
             for lab, fn in fns:
                 c = tcopies[j % len(tcopies)]
                 j += 1
@@ -588,6 +590,7 @@ def measure(dev, fns, meta, alias, scalars, bufspec, host, rot, copies, compare=
                 ms = dev.timed(fn, preps[lab][c])
                 if r >= 0:
                     times[lab].append(ms); order[lab].append(c)
+        loop_wall[1] = time.time()
     else:
         ring, pending, since = dev.events(len(fns) * sync_every), [], 0
 
@@ -600,6 +603,8 @@ def measure(dev, fns, meta, alias, scalars, bufspec, host, rot, copies, compare=
         for r in range(-warmup, reps):
             if r == 0 and warmup:                          # the warm-up's end: its wall time is the step's >= 1 s check
                 drain(); since = 0; warmup_s = time.perf_counter() - t0
+            if r == 0:
+                loop_wall[0] = time.time()
             for lab, fn in fns:
                 c = tcopies[j % len(tcopies)]
                 j += 1
@@ -614,10 +619,12 @@ def measure(dev, fns, meta, alias, scalars, bufspec, host, rot, copies, compare=
             if since == sync_every:
                 drain(); since = 0
         drain()
+        loop_wall[1] = time.time()
         if warmup and not reps:                            # warm-up only
             warmup_s = time.perf_counter() - t0
     anc = anchor_drift(times[fns[0][0]], anchor, drift)
-    return {"times": times, "copy_order": order, "anchor": anc, "compare": lines, "mode": mode, "warmup_s": warmup_s}, rc
+    return {"times": times, "copy_order": order, "anchor": anc, "compare": lines, "mode": mode, "warmup_s": warmup_s,
+            "loop_wall": loop_wall}, rc
 
 
 HYPOTHESIS = ("hypothesis: an isolated harness figure diagnoses; only the seeded served bench (agent bench) decides "
@@ -816,7 +823,7 @@ def main():
         out = {"status": HYPOTHESIS, "kernel": a.kernel, "grid": grid, "block": block, "power_level": lv, "reps": a.reps,
                "warmup": a.warmup, "rotation": rinfo, "anchor": anc, "arms": arms, "copy_order": res["copy_order"],
                "compare": res["compare"], "exit": rc, "arm_kernel": kname, "arm_buf": arm_bufs, "mode": a.mode,
-               "warmup_s": res["warmup_s"], "pre": [{"name": p["name"], "object": p["obj"], "sha256": p["sha256"], "grid": p["grid"],
+               "warmup_s": res["warmup_s"], "loop_wall": res["loop_wall"], "pre": [{"name": p["name"], "object": p["obj"], "sha256": p["sha256"], "grid": p["grid"],
                                                     "block": p["block"], "binds": plan[p["name"]]} for p in pres]}
         json.dump(out, open(a.json, "w"), indent=1)
     sys.exit(rc)

@@ -368,6 +368,10 @@ def seq_sync_checks():
         ok(syncs <= cap if mode == "queued" else syncs == cap, f"{mode} {warm}+{reps} rounds: {syncs} syncs in the loop (cap {cap})")
         ok(len(res["times"]["A"]) == reps and all(t == 1.0 for t in res["times"]["A"]), f"{mode}: {reps} target times, each the target's own")
         ok(mode == "sync" or (res.get("warmup_s") is not None and res["warmup_s"] >= 0), f"{mode}: the warm-up's wall seconds reported ({res.get('warmup_s')})")
+        # the timed loop's wall-clock span (epoch s), so a step reads the telemetry samples of the timed loop only, not the process's
+        # setup (servedseq DESIGN section 0: a whole-process summary averaged python start, fills and uploads into the 0.8-1.25 GHz)
+        lw = res.get("loop_wall")
+        ok(lw is not None and len(lw) == 2 and 1.7e9 < lw[0] <= lw[1], f"{mode}: the timed loop's wall span reported ({lw})")
 
 
 def seq_clean_checks():
