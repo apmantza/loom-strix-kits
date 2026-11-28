@@ -13,7 +13,11 @@ hwmon gives power, clock and the edge temperature. Tctl: the hwmon named k10temp
 
 CPU (user 11-24, E415): CPU and GPU share one DRAM system and the power budget, so CPU work beside a timed run slows it (a builder's
 7-core python during a reference half, load 9.4). Each sample carries the 1-min load average, the whole machine's busy CPU and the
-busy CPU of everything except --pid PID (the bench's own server), in % of one core (top's convention: 250 = 2.5 cores busy).
+busy CPU of everything except --pid PID (the bench's own server, or a step script) and every process born under it while recording
+(HRX-like E775: a harness step's own short-lived hsaco_run processes read as other CPU and other KFD clients), in % of one core
+(top's convention: 250 = 2.5 cores busy). Descendants are found by ppid as new pids appear (only new pids' stat is read: a full
+/proc scan costs ~12 ms); a process born and gone inside one 0.1 s sample is missed, its CPU then counted when its parent reaps it
+(cutime).
 A summary flags CONTAMINATED when that other CPU exceeds --cpu-max cores (default 2) in more than 10 % of the samples.
 
 Other GPU clients (HRX-like E631: served dispatches ran 1.2-1.8x slow on some nights with memory-placement leads refuted, and busy %
@@ -104,15 +108,53 @@ def opt(f, p):
         return ""
 
 
+def ppid_of(root, p):
+    st = open(os.path.join(root, f"proc/{p}/stat")).read()
+    return int(st[st.rindex(")") + 2:].split()[1])
+
+
+class Tree:
+    """PID and every process born under it since recording started; members stay members after they exit (a KFD entry can
+    outlive its /proc entry). Only pids not seen before are read, in ascending order so a parent is classified first."""
+    def __init__(self, root, pid):
+        self.root, self.members, self.known = root, {int(pid)}, {int(pid)}
+
+    def update(self):
+        try:
+            new = sorted(int(x) for x in os.listdir(os.path.join(self.root, "proc")) if x.isdigit() and int(x) not in self.known)
+        except OSError:
+            return self.members
+        for p in new:
+            try:
+                if ppid_of(self.root, p) in self.members:
+                    self.members.add(p)
+            except (OSError, ValueError, IndexError):
+                continue   # gone before it was read: unknown, retried next time
+            self.known.add(p)
+        return self.members
+
+
 def cpu_counters(root="/", pid=None):
-    """(wall s, busy jiffies, total jiffies, cpus, PID's utime + stime jiffies or None) from /proc"""
+    """(wall s, busy jiffies, total jiffies, cpus, own jiffies or None) from /proc; pid: one PID or a Tree (own = utime + stime
+    + cutime + cstime summed over its live members: a reaped member's time moves into its parent's cutime, never counted twice)"""
     with open(os.path.join(root, "proc/stat")) as f:
         lines = f.read().split("\n")
     v = [int(x) for x in lines[0].split()[1:]]
     cpus = sum(1 for l in lines if l.startswith("cpu") and l[3:4].isdigit())
     idle = v[3] + (v[4] if len(v) > 4 else 0)
     own = None
-    if pid:
+    if isinstance(pid, Tree):
+        own, alive = 0, 0
+        for p in pid.update():
+            try:
+                st = open(os.path.join(root, f"proc/{p}/stat")).read()
+            except OSError:
+                continue   # exited
+            fs = st[st.rindex(")") + 2:].split()
+            own += int(fs[11]) + int(fs[12]) + int(fs[13]) + int(fs[14])   # utime, stime, cutime, cstime (stat fields 14-17)
+            alive += 1
+        own = own if alive else None
+    elif pid:
         try:
             st = open(os.path.join(root, f"proc/{pid}/stat")).read()
             fs = st[st.rindex(")") + 2:].split()   # fields after the command name (which may hold spaces)
@@ -158,8 +200,9 @@ def gpu_clients(root="/", exclude=None):
     proc = os.path.join(root, "proc")
     comm = lambda p: (opt(lambda q: open(q).read().strip(), f"{proc}/{p}/comm") or "?")
     clients, unreadable = {}, 0
+    ex = {str(x) for x in (exclude.update() if isinstance(exclude, Tree) else [exclude] if exclude else [])}
     for p in sorted((x for x in os.listdir(proc) if x.isdigit()), key=int):
-        if p == str(exclude):
+        if p in ex:
             continue
         try:
             fds = os.listdir(f"{proc}/{p}/fd")
@@ -189,7 +232,7 @@ def gpu_clients(root="/", exclude=None):
             key = f"{kv.get('drm-pdev', '').strip()}/{cid}" if cid else f"pid{p}/fd{fd}"
             clients.setdefault(key, {"pid": int(p), "comm": comm(p), "ns": ns})
     kd = os.path.join(root, "sys/class/kfd/kfd/proc")
-    kfd = {p: comm(p) for p in (sorted(os.listdir(kd)) if os.path.isdir(kd) else []) if p.isdigit() and p != str(exclude)}
+    kfd = {p: comm(p) for p in (sorted(os.listdir(kd)) if os.path.isdir(kd) else []) if p.isdigit() and p not in ex}
     return {"t": round(time.time(), 3), "clients": clients, "kfd": kfd, "unreadable": unreadable}
 
 
@@ -207,6 +250,7 @@ def record(out, root="/", period=0.1, pid=None):
     clocks, tctl = extra_paths(root)
     tck = os.sysconf("SC_CLK_TCK")
     prev = None
+    pid = Tree(root, pid) if pid else None
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))   # the callers' `kill $TEL`: leave through the final client snapshot
     with open(out, "w", buffering=1) as f, open(clients_path(out), "w", buffering=1) as cf:
         snapshot(cf, root, pid)

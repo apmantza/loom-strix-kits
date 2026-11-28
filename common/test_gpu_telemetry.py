@@ -163,6 +163,43 @@ with tempfile.TemporaryDirectory() as root:
     case("record: first sample's CPU columns empty, a later one shows the /proc/stat delta (1 core = 100 %)",
          rows[0][10:] == ["", ""] and ["100", "100"] in [r[10:] for r in rows])
 
+# The step's own processes are not 'other' (HRX-like E775: q255's harness, a run of short hsaco_run processes started by the step
+# script, read CPU-CONTAMINATED (p90 27.8 cores) and GPU-CONTAMINATED (its last hsaco_run's KFD entry, pid gone by the final
+# snapshot) with no third client). --pid PID excludes PID and every process born under it while recording, also after it exits.
+def stat(pid, comm, ppid, utime=0, cutime=0):
+    return f"{pid} ({comm}) S {ppid} {pid} {pid} 0 -1 0 0 0 0 0 {utime} 0 {cutime} 0 20 0 1 0 0 0 0\n"
+
+
+def own_tree_run(root, ppid):
+    """record --pid 4242; a child (parent ppid) appears, burns all the busy CPU, opens KFD and exits before the end"""
+    fake_sysfs(root)
+    put(root, "proc/4242/stat", stat(4242, "bash", 1))
+    out = os.path.join(root, "o.tel.tsv")
+    p = subprocess.Popen([sys.executable, TOOL, "--root", root, "record", out, "--pid", "4242"], env=dict(os.environ, GPU_TEL_CLIENT_PERIOD="0.2"))
+    time.sleep(0.3)
+    put(root, "proc/4243/stat", stat(4243, "hsaco_run", ppid))
+    os.makedirs(os.path.join(root, "sys/class/kfd/kfd/proc/4243"))
+    time.sleep(0.3)
+    put(root, "proc/stat", "cpu  500 0 100 1200 0 0 0 0 0 0\ncpu0 1 0 0 0\ncpu1 1 0 0 0\n")   # 1 core busy
+    put(root, "proc/4243/stat", stat(4243, "hsaco_run", ppid, utime=1000))
+    time.sleep(0.3)
+    shutil.rmtree(os.path.join(root, "proc/4243"))                       # exited; its KFD entry lingers (as on 11-28)
+    time.sleep(0.3)
+    p.terminate(); p.wait()
+    rows = [l.rstrip("\n").split("\t") for l in open(out)]
+    return rows, run("summary", out, "h")[1]
+
+
+with tempfile.TemporaryDirectory() as root:
+    rows, out = own_tree_run(root, 4242)
+    case("own tree: a child of --pid burning the CPU is not other CPU", ["100", "0"] in [r[10:] for r in rows]
+         and ["100", "100"] not in [r[10:] for r in rows])
+    case("own tree: a child of --pid that exited is not another KFD client", "  gpu h: clean" in out)
+with tempfile.TemporaryDirectory() as root:
+    rows, out = own_tree_run(root, 1)                                   # control: the same process, not under --pid
+    case("own tree control: an unrelated process is other CPU and a KFD client", ["100", "100"] in [r[10:] for r in rows]
+         and "GPU-CONTAMINATED" in out)
+
 # Other GPU clients beside the run (HRX-like E631: served flash2 dispatches ran 1.2-1.8x slow on some nights with memory-placement
 # leads refuted; desktop clients time-sharing the GPU are the next hypothesis, and busy % cannot say whose work it was). The
 # recorder snapshots every amdgpu DRM client's engine counters (/proc/PID/fdinfo, cumulative ns per client) and every KFD process
