@@ -25,12 +25,23 @@ under another export name; --kernel still names the .loom launch region and the 
 --arm-buf LABEL:NAME=FILL gives arm LABEL its own buffer NAME (same size as --buf NAME, its own copies under --rotate) filled with
 FILL, e.g. the same weights in another byte layout: every other arm reads the shared buffer, and --compare still checks every arm's
 output against the first arm's.
+Served sequence (HRX-like servedseq 11-28): --pre NAME=OBJ (repeatable, in launch order) launches kernel NAME from OBJ, untimed,
+before every launch of every arm (clean, warm-up and timed), as serving runs a kernel after its producers in one command buffer. All
+launches share one --buf pool; each binds the buffers among its argument names; a --buf no launch binds, a launch missing one, and a
+--pre-grid / --pre-workload / --pre-scalar for a kernel not in --pre are refused. A predecessor's grid comes from --loom with
+--pre-workload NAME:k=v,... (default --workload) or --pre-grid NAME:X,Y,Z; its scalars from --pre-scalar NAME:k=v,... only.
+Under --rotate the predecessors bind copy 0 (they are the producer) and only the target's buffers rotate: the target reads copies
+1..K-1, never what the predecessors just wrote (the detached arm); without --rotate it reads their output (the served pairing).
+Timing mode: --sync (default for now) records events and synchronises the host after every timed launch, which leaves the GPU idle
+between launches (HRX-like E487: 0.8-1.25 GHz in every failed reproduction); --queued enqueues every round without a host sync,
+synchronises once per 64 rounds and prints the warm-up's wall seconds (size --warmup to >= 1 s).
 usage: hsaco_run.py [--loom FILE --workload k=v,...] [--grid X,Y,Z] --kernel NAME [--scalar k=v ...] --buf NAME=BYTES[:FILL] ...
                     [--reps 20] [--warmup 3] [--bytes N (GB/s)] [--compare NAME] [--rotate auto|N [--write-only NAME]]
                     [--anchor N [--drift 0.10]] [--json FILE] [--arm-kernel LABEL=NAME] [--arm-buf LABEL:NAME=FILL]
+                    [--pre NAME=OBJ [--pre-workload NAME:k=v | --pre-grid NAME:X,Y,Z] [--pre-scalar NAME:k=v]] [--sync | --queued]
                     [--dry-run] LABEL=OBJ.hsaco [LABEL=OBJ ...]"""
 import os
-import argparse, ctypes as C, math, re, statistics, struct, sys
+import argparse, ctypes as C, hashlib, math, re, statistics, struct, sys, time
 
 import msgpack
 import numpy as np
@@ -300,17 +311,18 @@ def free_memory(meminfo="/proc/meminfo", drm="/sys/class/drm/card*/device"):
 ALIGN = 4096
 
 
-def rotation_plan(bufspec, write_only, rotate_bytes):
+def rotation_plan(bufspec, write_only, rotate_bytes, producer=False):
     """(rotated names, bytes per copy, copies): every buffer rotates except those named write-only (the kernel never reads them:
     an unknown name is refused, and a buffer not named is assumed read, so a miss costs memory, never a warm read). Copies = the
-    fewest whose rotated bytes together reach ROTATE_BYTES (1 when one copy already does, or when rotation is off)."""
+    fewest whose rotated bytes together reach ROTATE_BYTES (1 when one copy already does, or when rotation is off). PRODUCER
+    (sequence mode, BUFSPEC = the target's buffers): one more copy, copy 0, which the predecessors write and the target never reads."""
     bad = sorted(set(write_only) - set(bufspec))
     if bad:
         sys.exit(f"--write-only names no buffer: {bad} (buffers: {sorted(bufspec)})")
     rot = [k for k in bufspec if k not in write_only]
     per = sum(bufspec[k][0] for k in rot)
     copies = max(1, math.ceil(rotate_bytes / per)) if rotate_bytes and per else 1
-    return rot, per, copies
+    return rot, per, copies + (1 if producer and rotate_bytes and per else 0)
 
 
 def memory_guard(bufspec, rot, copies, free, budget, arm_names=()):
@@ -370,6 +382,50 @@ def arm_options(arm_kernel, arm_buf, labels, bufspec):
     return kern, bufs
 
 
+def pre_options(pre, pre_grid, pre_workload, pre_scalar, arm_buf=()):
+    """[{name, obj, grid, workload, scalars}] in launch order from --pre NAME=OBJ, --pre-grid NAME:X,Y,Z, --pre-workload NAME:k=v,...
+    and --pre-scalar NAME:k=v,... Refuses a malformed --pre, a kernel twice, an option for a kernel not in --pre or given twice, a
+    grid and a workload for one kernel, and --arm-buf beside --pre (the shared predecessors write the shared buffers, so an arm's own
+    copy would never hold their output). Recurrence (HRX-like E318): an option that matched nothing ran and was timed as if it had."""
+    out = {}
+    for it in pre:
+        name, _, obj = it.partition("=")
+        if not name or not obj:
+            sys.exit(f"--pre {it!r}: NAME=OBJ")
+        if name in out:
+            sys.exit(f"--pre: {name} given twice (one launch per kernel; its options are keyed by name)")
+        out[name] = {"name": name, "obj": obj, "grid": None, "workload": None, "scalars": {}}
+    if out and arm_buf:
+        sys.exit("--arm-buf with --pre: the predecessors write the shared buffers, an arm's own copy would never hold their output")
+    for opt, items, key in (("--pre-grid", pre_grid, "grid"), ("--pre-workload", pre_workload, "workload"), ("--pre-scalar", pre_scalar, "scalars")):
+        for it in items:
+            name, _, val = it.partition(":")
+            if name not in out or not val:
+                sys.exit(f"{opt} {it!r}: NAME:VALUES with NAME a kernel in --pre ({sorted(out)}): {name} is not in --pre")
+            if out[name][key]:
+                sys.exit(f"{opt}: {name} given twice")
+            out[name][key] = tuple(int(x) for x in val.split(",")) if key == "grid" else kv([val])
+        if key == "workload":
+            both = [n for n, p in out.items() if p["grid"] and p["workload"]]
+            if both:
+                sys.exit(f"--pre-grid and --pre-workload both given for {both}: one source of the grid")
+    return list(out.values())
+
+
+def bind_plan(launches, bufspec):
+    """{launch: [buffers it binds, in --buf order]} for LAUNCHES [(what, meta, alias)]: a launch binds every --buf named among its
+    buffer arguments' names (bind_names). Refuses a --buf no launch binds (a misspelt name, or a buffer meant for a kernel not in
+    the sequence); a launch missing one of its buffers is refused by pack_kernargs."""
+    plan = {}
+    for what, meta, alias in launches:
+        names = set().union(*([alias[a[".name"]] for a in meta[".args"] if a[".value_kind"] == "global_buffer"] or [set()]))
+        plan[what] = [k for k in bufspec if k in names]
+    unused = [k for k in bufspec if not any(k in v for v in plan.values())]
+    if unused:
+        sys.exit(f"--buf {unused}: no launch binds it (launches: {sorted(plan)})")
+    return plan
+
+
 # ------------------------------------------------------------------------------------------------------------ HIP
 class Hip:
     """the device boundary: addresses are ints; prepare() builds a launch's kernarg packet ahead of the timed region (host work
@@ -408,27 +464,60 @@ class Hip:
         extra = (C.c_void_p * 5)(C.c_void_p(1), C.cast(kbuf, C.c_void_p), C.c_void_p(2), C.cast(C.pointer(ksize), C.c_void_p), C.c_void_p(3))
         return (kbuf, ksize, extra)                        # kept alive with the packet
 
-    def launch(self, fn, prep, what):
-        self.ck(self.h.hipModuleLaunchKernel(fn, *self.grid, *self.block, 0, None, None, prep[2]), "launch")
+    def enqueue(self, fn, prep, grid=None, block=None):
+        """launch on the null stream, no host sync (grid / block default to the constructor's: the target's)"""
+        self.ck(self.h.hipModuleLaunchKernel(fn, *(grid or self.grid), *(block or self.block), 0, None, None, prep[2]), "launch")
+
+    def launch(self, fn, prep, what, grid=None, block=None):
+        self.enqueue(fn, prep, grid, block)
         self.ck(self.h.hipDeviceSynchronize(), f"run {what}")
 
     def timed(self, fn, prep):
+        """--sync: one launch between two events, the host waits for it (the GPU idles until the next launch: HRX-like E487)"""
         h = self.h
         self.ck(h.hipEventRecord(self.e0, None), "rec")
-        self.ck(h.hipModuleLaunchKernel(fn, *self.grid, *self.block, 0, None, None, prep[2]), "launch")
+        self.enqueue(fn, prep)
         self.ck(h.hipEventRecord(self.e1, None), "rec")
         self.ck(h.hipEventSynchronize(self.e1), "sync")
-        ms = C.c_float(); self.ck(h.hipEventElapsedTime(C.byref(ms), self.e0, self.e1), "elapsed")
+        return self.elapsed(self.e0, self.e1)
+
+    def events(self, n):
+        """N event pairs, reused as a ring by --queued (read after each sync, before reuse)"""
+        out = []
+        for _ in range(n):
+            e = (C.c_void_p(), C.c_void_p())
+            self.ck(self.h.hipEventCreate(C.byref(e[0])), "event"); self.ck(self.h.hipEventCreate(C.byref(e[1])), "event")
+            out.append(e)
+        return out
+
+    def record(self, e):
+        self.ck(self.h.hipEventRecord(e, None), "rec")
+
+    def sync(self):
+        self.ck(self.h.hipDeviceSynchronize(), "sync")
+
+    def elapsed(self, e0, e1):
+        ms = C.c_float(); self.ck(self.h.hipEventElapsedTime(C.byref(ms), e0, e1), "elapsed")
         return ms.value
 
 
 def measure(dev, fns, meta, alias, scalars, bufspec, host, rot, copies, compare=(), save=(), reps=20, warmup=3, anchor=0,
-            drift=0.10, arm_host=None):
+            drift=0.10, arm_host=None, pre=(), mode="sync", sync_every=64):
     """Allocate (rotated buffers: COPIES page-aligned copies in one block, each filled from the same host bytes; ARM_HOST {label:
     {buffer: bytes}}: that arm's own allocation of the buffer, copied the same way), launch every object once per copy (outputs of
     every copy kept for --compare), then time WARMUP + REPS interleaved rounds, launch j on copy j mod COPIES. Returns (result dict,
-    exit code)."""
+    exit code).
+    PRE [{name, fn, meta, alias, scalars, grid, block}] (sequence mode): launched in order, untimed, before every launch of every arm
+    (clean ones too, so --compare sees the target reading their output), always on copy 0; the target then reads copies 1..COPIES-1
+    when COPIES > 1 (rotation_plan(producer=True)), else copy 0, the buffers they just wrote.
+    MODE 'sync': the host waits after every timed launch (dev.timed). 'queued': each round enqueues pre..., event, target, event with
+    no host sync; one sync per SYNC_EVERY rounds, after which that ring of event pairs is read; result['warmup_s'] is the wall time of
+    the warm-up rounds. result['loop_wall']: [start, end] of the timed rounds in epoch seconds (the telemetry samples to read)."""
     arm_host = arm_host or {}
+    if mode not in ("sync", "queued"):
+        sys.exit(f"timing mode {mode!r}: sync or queued")
+    first = 1 if pre and copies > 1 else 0                 # the target's first copy: copy 0 belongs to the predecessors
+    tcopies = list(range(first, copies))
 
     def block(k):
         n = bufspec[k][0]
@@ -436,56 +525,106 @@ def measure(dev, fns, meta, alias, scalars, bufspec, host, rot, copies, compare=
         b = dev.alloc(stride * copies if k in rot else n)
         return [b + c * stride for c in range(copies)]
     shared = {k: block(k) for k in bufspec}
+    bound = lambda m, al: {k for k in bufspec if any(k in al[a[".name"]] for a in m[".args"] if a[".value_kind"] == "global_buffer")}
+    tb = bound(meta, alias)
     addr, preps, data = {}, {}, {}
     for lab, _ in fns:
         own = {k: block(k) for k in arm_host.get(lab, {})}
         addr[lab] = [{k: (own.get(k) or shared[k])[c] for k in bufspec} for c in range(copies)]
-        preps[lab] = [dev.prepare(pack_kernargs(meta, alias, scalars, addr[lab][c])) for c in range(copies)]
+        preps[lab] = [dev.prepare(pack_kernargs(meta, alias, scalars, {k: v for k, v in addr[lab][c].items() if k in tb}))
+                      for c in range(copies)]
         data[lab] = {**host, **arm_host.get(lab, {})}
+    pl = [(p, dev.prepare(pack_kernargs(p["meta"], p["alias"], p["scalars"],
+                                        {k: shared[k][0] for k in bound(p["meta"], p["alias"])}))) for p in pre]
+
+    def run_pre(launch):
+        for p, pp in pl:
+            launch(p["fn"], pp, p["grid"], p["block"])
     names = [c.split(":")[0] for c in compare]
     outs, rc, lines = {}, 0, []
     for lab, fn in fns:                                    # clean launches: every copy, outputs kept for --compare
         outs[lab] = []
-        for c in range(copies):
-            for k, v in data[lab].items():
-                dev.write(addr[lab][c][k], v)
+        for c in tcopies:
+            seen = set()
+            for cc in sorted({0, c}) if pre else (c,):     # the predecessors' copy 0 and the target's copy, each written once
+                for k, v in data[lab].items():
+                    if addr[lab][cc][k] not in seen:
+                        seen.add(addr[lab][cc][k]); dev.write(addr[lab][cc][k], v)
+            run_pre(lambda f, pp, g, b: dev.launch(f, pp, "pre", g, b))
             dev.launch(fn, preps[lab][c], lab)
             outs[lab].append({n: dev.read(addr[lab][c][n], len(host[n])) for n in names})
-            if c == 0:
+            if c == tcopies[0]:
                 for sv in save:
                     name, _, prefix = sv.partition("=")
-                    dev.read(addr[lab][0][name], len(host[name])).tofile(f"{prefix or name}.{lab}.bin")
+                    dev.read(addr[lab][c][name], len(host[name])).tofile(f"{prefix or name}.{lab}.bin")
     for cmp in compare:
         name, _, dt = cmp.partition(":")
         ref = outs[fns[0][0]][0][name]
         for lab, _ in fns:
-            for c in range(copies):
-                if (lab, c) == (fns[0][0], 0):
+            for i, c in enumerate(tcopies):
+                if (lab, i) == (fns[0][0], 0):
                     continue
-                o, who = outs[lab][c][name], f"{lab}" + (f" copy {c}" if copies > 1 else "")
+                o, who = outs[lab][i][name], f"{lab}" + (f" copy {c}" if len(tcopies) > 1 else "")
                 if np.array_equal(o, ref):
-                    if c == 0:
+                    if i == 0:
                         lines.append(f"compare {name}: {lab} == {fns[0][0]} (bytes equal)")
                     continue
                 t = {"f16": np.float16, "f32": np.float32}.get(dt or "f32")
                 d = np.abs(o.view(t).astype(np.float64) - ref.view(t).astype(np.float64))
-                lines.append(f"compare {name}: {who} != {fns[0][0]}" + (" copy 0" if copies > 1 else "")
+                lines.append(f"compare {name}: {who} != {fns[0][0]}" + (f" copy {tcopies[0]}" if len(tcopies) > 1 else "")
                              + f": max |diff| {np.nanmax(d):.4g}, {int((d > 0).sum())} elements differ")
                 rc = 1
-        if copies > 1 and rc == 0:
-            lines.append(f"compare {name}: all {copies} copies equal, every object")
+        if len(tcopies) > 1 and rc == 0:
+            lines.append(f"compare {name}: all {len(tcopies)} copies equal, every object")
     times = {lab: [] for lab, _ in fns}
     order = {lab: [] for lab, _ in fns}
-    j = 0
-    for r in range(-warmup, reps):                         # interleaved: every object once per round, each launch the next copy
-        for lab, fn in fns:
-            c = j % copies
-            j += 1
-            ms = dev.timed(fn, preps[lab][c])
-            if r >= 0:
-                times[lab].append(ms); order[lab].append(c)
+    j, warmup_s, loop_wall = 0, None, [None, None]
+    if mode == "sync":
+        for r in range(-warmup, reps):                     # interleaved: every object once per round, each launch the next copy
+            if r == 0:
+                loop_wall[0] = time.time()
+            for lab, fn in fns:
+                c = tcopies[j % len(tcopies)]
+                j += 1
+                run_pre(lambda f, pp, g, b: dev.enqueue(f, pp, g, b))
+                ms = dev.timed(fn, preps[lab][c])
+                if r >= 0:
+                    times[lab].append(ms); order[lab].append(c)
+        loop_wall[1] = time.time()
+    else:
+        ring, pending, since = dev.events(len(fns) * sync_every), [], 0
+
+        def drain():
+            dev.sync()
+            for lab, k, c in pending:
+                times[lab].append(dev.elapsed(*ring[k])); order[lab].append(c)
+            pending.clear()
+        t0, warmup_s = time.perf_counter(), 0.0
+        for r in range(-warmup, reps):
+            if r == 0 and warmup:                          # the warm-up's end: its wall time is the step's >= 1 s check
+                drain(); since = 0; warmup_s = time.perf_counter() - t0
+            if r == 0:
+                loop_wall[0] = time.time()
+            for lab, fn in fns:
+                c = tcopies[j % len(tcopies)]
+                j += 1
+                run_pre(lambda f, pp, g, b: dev.enqueue(f, pp, g, b))
+                if r < 0:
+                    dev.enqueue(fn, preps[lab][c])
+                    continue
+                k = len(pending)
+                dev.record(ring[k][0]); dev.enqueue(fn, preps[lab][c]); dev.record(ring[k][1])
+                pending.append((lab, k, c))
+            since += 1
+            if since == sync_every:
+                drain(); since = 0
+        drain()
+        loop_wall[1] = time.time()
+        if warmup and not reps:                            # warm-up only
+            warmup_s = time.perf_counter() - t0
     anc = anchor_drift(times[fns[0][0]], anchor, drift)
-    return {"times": times, "copy_order": order, "anchor": anc, "compare": lines}, rc
+    return {"times": times, "copy_order": order, "anchor": anc, "compare": lines, "mode": mode, "warmup_s": warmup_s,
+            "loop_wall": loop_wall}, rc
 
 
 HYPOTHESIS = ("hypothesis: an isolated harness figure diagnoses; only the seeded served bench (agent bench) decides "
@@ -526,6 +665,17 @@ def main():
                     "--kernel, which still names the launch region and the shared argument layout)")
     ap.add_argument("--arm-buf", action="append", default=[], help="LABEL:NAME=FILL: arm LABEL reads its own buffer NAME (the --buf "
                     "size, own copies under --rotate) filled with FILL; not the first arm")
+    ap.add_argument("--pre", action="append", default=[], help="NAME=OBJ: launch kernel NAME from OBJ, untimed, before every launch of "
+                    "every arm (repeatable, in launch order); it binds the --buf pool by name, copy 0 under --rotate")
+    ap.add_argument("--pre-grid", action="append", default=[], help="NAME:X,Y,Z: a predecessor's grid (instead of its --loom region)")
+    ap.add_argument("--pre-workload", action="append", default=[], help="NAME:k=v,...: a predecessor's workload values (default --workload)")
+    ap.add_argument("--pre-scalar", action="append", default=[], help="NAME:k=v,...: a predecessor's scalars (no default)")
+    tm = ap.add_mutually_exclusive_group()
+    tm.add_argument("--sync", dest="mode", action="store_const", const="sync", help="host sync after every timed launch (default for "
+                    "now; idles the GPU between launches, HRX-like E487)")
+    tm.add_argument("--queued", dest="mode", action="store_const", const="queued", help="no host sync inside a batch: one per 64 rounds; "
+                    "size --warmup to >= 1 s (printed)")
+    ap.set_defaults(mode="sync")
     a = ap.parse_args()
     objs = [o.split("=", 1) if "=" in o else (o, o) for o in a.objects]
     labels = [lab for lab, _ in objs]
@@ -537,6 +687,7 @@ def main():
         sz, _, how = rest.partition(":")
         bufspec[n] = (int(float(sz)), how or "zero")
     arm_kern, arm_bufs = arm_options(a.arm_kernel, a.arm_buf, labels, bufspec)
+    pres = pre_options(a.pre, a.pre_grid, a.pre_workload, a.pre_scalar, a.arm_buf)
     kname = {lab: arm_kern.get(lab, a.kernel) for lab in labels}
     metas = [name_args(kernel_meta(p, kname[lab]), a.arg_names.split(",") if a.arg_names else None) for lab, p in objs]
     lay = [arg_layout(m) for m in metas]
@@ -564,7 +715,31 @@ def main():
         sys.exit(f"workgroup {block} exceeds the kernel's max_flat_workgroup_size {metas[0]['.max_flat_workgroup_size']}")
     args, alias = bind_names(metas[0], dev)
     scalars = kv(a.scalar)
+    src = open(a.loom).read() if a.loom else None
+    for p in pres:                                        # predecessors: metadata, grid (region or --pre-grid), aliases
+        p["meta"] = name_args(kernel_meta(p["obj"], p["name"]), None)
+        pdev, p["block"] = None, None
+        if src is not None:
+            pwork, pbody, pdev = loom_kernel(src, p["name"])
+            if p["grid"] is None:
+                w = p["workload"] if p["workload"] is not None else kv(a.workload)
+                miss = [x for x in pwork if x not in w]
+                if miss:
+                    sys.exit(f"pre {p['name']}: workload needs {miss} (--pre-workload {p['name']}:k=v or --workload)")
+                p["grid"], p["block"] = eval_config(pbody, w)
+        if p["grid"] is None:
+            sys.exit(f"pre {p['name']}: no grid: give --loom (and a workload) or --pre-grid {p['name']}:X,Y,Z")
+        if p["block"] is None:
+            p["block"] = tuple(p["meta"].get(".reqd_workgroup_size") or [p["meta"][".max_flat_workgroup_size"], 1, 1])
+        if math.prod(p["block"]) > p["meta"][".max_flat_workgroup_size"]:
+            sys.exit(f"pre {p['name']}: workgroup {p['block']} exceeds its max_flat_workgroup_size")
+        p["alias"] = bind_names(p["meta"], pdev)[1]
+        p["sha256"] = hashlib.sha256(open(p["obj"], "rb").read()).hexdigest()
+    plan = bind_plan([("target", metas[0], alias)] + [(p["name"], p["meta"], p["alias"]) for p in pres], bufspec)
     print(f"kernel {a.kernel}: grid {grid} x workgroup {block}; kernarg {metas[0]['.kernarg_segment_size']} B")
+    for p in pres:
+        print(f"  pre {p['name']}: grid {p['grid']} x workgroup {p['block']}; {p['obj']}  vgpr {p['meta'].get('.vgpr_count')} "
+              f"lds {p['meta'].get('.group_segment_fixed_size')} B; binds {plan[p['name']]}; untimed, before every launch")
     lv = power_levels()
     print(f"  power level {'/'.join(lv)}" + ("" if lv == ["auto"] else "  ** NOT the serving level (auto): times here need not hold in service (HRX-like E300) **"))
     if lv != ["auto"] and not a.dry_run and os.environ.get("HSACO_RUN_ANY_LEVEL") != "1":
@@ -572,11 +747,12 @@ def main():
         # caller only wants counts (common/counters.sh sets HSACO_RUN_ANY_LEVEL=1) or says so explicitly
         sys.exit(f"hsaco_run: power level {'/'.join(lv)}, not auto: timings would not hold in service (set HSACO_RUN_ANY_LEVEL=1 for counts)")
     if a.loom:                                            # buffers too small for the kernel's own views refuse before any launch
-        need, skipped = view_needs(open(a.loom).read(), a.kernel, {**kv(a.workload), **scalars})
-        short = [f"{k}: {bufspec[k][0]} B given, {v[1]} needs {v[0]} B" for k, v in sorted(need.items()) if k in bufspec and bufspec[k][0] < v[0]]
-        if short:
-            sys.exit("buffers smaller than the kernel's views:\n  " + "\n  ".join(short))
-        print(f"  buffer sizes checked against {len(need)} sized views ({skipped} views not sizable statically)")
+        for kn, vals in [(a.kernel, {**kv(a.workload), **scalars})] + [(p["name"], {**(p["workload"] or kv(a.workload)), **p["scalars"]}) for p in pres]:
+            need, skipped = view_needs(src, kn, vals)
+            short = [f"{k}: {bufspec[k][0]} B given, {v[1]} needs {v[0]} B" for k, v in sorted(need.items()) if k in bufspec and bufspec[k][0] < v[0]]
+            if short:
+                sys.exit(f"buffers smaller than {kn}'s views:\n  " + "\n  ".join(short))
+            print(f"  buffer sizes checked against {len(need)} sized views of {kn} ({skipped} views not sizable statically)")
     for x in args:
         names = sorted(alias[x[".name"]])
         print(f"  {x['.offset']:4d} {x['.size']}B {x['.value_kind']:13s} {'/'.join(names)}")
@@ -594,28 +770,38 @@ def main():
     elif rspec:
         rbytes = int(float(rspec))
     wo = [x for it in a.write_only for x in it.split(",") if x]
-    rot, per, copies = rotation_plan(bufspec, wo if rspec else list(bufspec), rbytes)
+    tspec = {k: bufspec[k] for k in plan["target"]} if pres else bufspec   # sequence mode: only the target's buffers rotate
+    rot, per, copies = rotation_plan(tspec, wo if rspec else list(tspec), rbytes, producer=bool(pres))
     rinfo = {"bytes": rbytes, "spec": rspec, "llc_bytes": llc[0] if llc else None, "llc_source": llc[1] if llc else None,
-             "copies": copies, "per_copy_bytes": per, "rotated": rot if rspec else [], "single": [k for k in bufspec if k not in rot]}
+             "copies": copies, "per_copy_bytes": per, "rotated": rot if rspec else [], "single": [k for k in bufspec if k not in rot],
+             "producer_copy": bool(pres and copies > 1)}
     if rspec:
         free = free_memory()
         total = memory_guard(bufspec, rot, copies, free, a.mem_budget, [k for d in arm_bufs.values() for k in d])
         rinfo.update(total_bytes=total, free=free[1], budget=a.mem_budget)
         print(f"  rotation: {copies} copies x {per / 2**20:.1f} MiB of {rot} (target {rbytes / 2**20:.1f} MiB"
               + (f" = 2 x {llc[0] / 2**20:.0f} MiB, {llc[1]}" if llc else "") + f"); single: {rinfo['single']}; "
-              f"{total / 2**30:.2f} GiB of {free[1]}" + ("  (1 copy: the inputs alone reach the target)" if copies == 1 else ""))
+              f"{total / 2**30:.2f} GiB of {free[1]}" + ("  (1 copy: the inputs alone reach the target)" if copies == 1 else "")
+              + (f"; predecessors write producer copy 0, the target reads copies 1..{copies - 1}" if rinfo["producer_copy"] else ""))
+    print(f"  timing: {a.mode}" + ("  (host sync after every timed launch: the GPU idles between launches, HRX-like E487)" if a.mode == "sync" else
+                                    f"  (one sync per 64 rounds; warm-up {a.warmup} rounds, its wall seconds printed)"))
     if a.dry_run:
-        pack_kernargs(metas[0], alias, scalars, {k: 0 for k in bufspec})   # the same checks, no device
+        pack_kernargs(metas[0], alias, scalars, {k: 0 for k in plan["target"]})   # the same checks, no device
+        for p in pres:
+            pack_kernargs(p["meta"], p["alias"], p["scalars"], {k: 0 for k in plan[p["name"]]})
         print("dry run: arguments complete")
         return
     hip, rng = Hip(grid, block), np.random.default_rng(a.seed)
     host = {k: fill(n, how, rng) for k, (n, how) in bufspec.items()}
     arm_host = {lab: {k: fill(bufspec[k][0], how, rng) for k, how in d.items()} for lab, d in arm_bufs.items()}
     fns = [(lab, hip.load(p, kname[lab])) for lab, p in objs]
+    pre = [{**p, "fn": hip.load(p["obj"], p["name"])} for p in pres]
     res, rc = measure(hip, fns, metas[0], alias, scalars, bufspec, host, rot if rspec else [], copies, a.compare, a.save,
-                      a.reps, a.warmup, a.anchor, a.drift, arm_host)
+                      a.reps, a.warmup, a.anchor, a.drift, arm_host, pre, a.mode)
     for l in res["compare"]:
         print(l)
+    if res["warmup_s"] is not None:
+        print(f"warm-up: {a.warmup} rounds in {res['warmup_s']:.3f} s (wall)" + ("  ** under 1 s: the clock may not have settled **" if res["warmup_s"] < 1 else ""))
     times, anc = res["times"], res["anchor"]
     base = statistics.median(times[fns[0][0]])
     arms = {}
@@ -636,7 +822,9 @@ def main():
         import json
         out = {"status": HYPOTHESIS, "kernel": a.kernel, "grid": grid, "block": block, "power_level": lv, "reps": a.reps,
                "warmup": a.warmup, "rotation": rinfo, "anchor": anc, "arms": arms, "copy_order": res["copy_order"],
-               "compare": res["compare"], "exit": rc, "arm_kernel": kname, "arm_buf": arm_bufs}
+               "compare": res["compare"], "exit": rc, "arm_kernel": kname, "arm_buf": arm_bufs, "mode": a.mode,
+               "warmup_s": res["warmup_s"], "loop_wall": res["loop_wall"], "pre": [{"name": p["name"], "object": p["obj"], "sha256": p["sha256"], "grid": p["grid"],
+                                                    "block": p["block"], "binds": plan[p["name"]]} for p in pres]}
         json.dump(out, open(a.json, "w"), indent=1)
     sys.exit(rc)
 
