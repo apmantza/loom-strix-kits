@@ -53,10 +53,14 @@ def readelf_args(path):
 
 class FakeDev:
     """hsaco_run.Hip's boundary in host memory (the device is the one process boundary; no GPU here): a bump allocator over a byte
-    array, kernels as Python callables over (memory, kernarg packet), timings from a list. Records each timed launch's packet."""
+    array, kernels as Python callables over (memory, kernarg packet), timings from a list. Records each timed launch's packet.
+    Queued mode (enqueue / events / record / sync / elapsed): a kernel runs at enqueue (in order, as the null stream does); its device
+    time is the callable's `ms` attribute (default 1.0) added to a device clock; an event stamps the clock; reading an event recorded
+    after the last sync is an error (HIP: not ready). `ops` logs every launch ('launch' clean, 'enqueue', 'timed'), record and sync."""
     def __init__(self, times=()):
         import numpy as np
-        self.mem, self.top, self.times, self.timed_packets = np.zeros(1 << 20, np.uint8), 4096, list(times), []
+        self.mem, self.top, self.times, self.timed_packets = np.zeros(1 << 21, np.uint8), 4096, list(times), []
+        self.ops, self.clock, self.stamp, self.synced, self.packets = [], 0.0, {}, set(), []
 
     def alloc(self, n):
         a = self.top; self.top += -(-n // 4096) * 4096
@@ -72,12 +76,32 @@ class FakeDev:
     def prepare(self, kargs):
         return kargs
 
-    def launch(self, fn, prep, what):
-        fn(self.mem, prep)
+    def _run(self, kind, fn, prep):
+        fn(self.mem, prep); self.clock += getattr(fn, "ms", 1.0)
+        self.ops.append((kind, getattr(fn, "label", "?"))); self.packets.append((kind, getattr(fn, "label", "?"), prep))
+
+    def launch(self, fn, prep, what, grid=None, block=None):
+        self._run("launch", fn, prep); self.ops.append(("sync",))
+
+    def enqueue(self, fn, prep, grid=None, block=None):
+        self._run("enqueue", fn, prep)
 
     def timed(self, fn, prep):
-        fn(self.mem, prep); self.timed_packets.append(prep)
-        return self.times.pop(0) if self.times else 1.0
+        self._run("timed", fn, prep); self.timed_packets.append(prep); self.ops.append(("sync",))
+        return self.times.pop(0) if self.times else getattr(fn, "ms", 1.0)
+
+    def events(self, n):
+        return [(2 * i, 2 * i + 1) for i in range(n)]
+
+    def record(self, e):
+        self.stamp[e] = self.clock; self.synced.discard(e); self.ops.append(("record", e))
+
+    def sync(self):
+        self.synced |= set(self.stamp); self.ops.append(("sync",))
+
+    def elapsed(self, e0, e1):
+        assert e0 in self.synced and e1 in self.synced, "event read before a sync (HIP: not ready)"
+        return self.stamp[e1] - self.stamp[e0]
 
 
 def cold_cache_checks():
@@ -222,6 +246,144 @@ def arm_checks():
     ok(hr.memory_guard(spec, rot, copies, free, 1.0, ["w"]) == base + copies * 4096, "memory guard adds an arm's own w copies")
 
 
+def seq_setup():
+    """the sequence fixture: P1 (x -> p = x + 1), P2 (p -> m = p + 1), target T / U (m, g -> out = m + g, bytes mod 256); P1 and P2
+    take 1000 / 100 ms of fake device time, T 1 and U 2, so a figure that included a predecessor cannot pass for the target's."""
+    import numpy as np, struct
+    def meta(bufs):
+        a = [{".name": b, ".offset": 8 * i, ".size": 8, ".value_kind": "global_buffer"} for i, b in enumerate(bufs)]
+        a.append({".name": "n", ".offset": 8 * len(bufs), ".size": 4, ".value_kind": "by_value"})
+        return {".args": a, ".kernarg_segment_size": 8 * len(bufs) + 8}
+
+    def kern(label, ms, f):
+        def k(mem, ka):
+            nb = (len(ka) - 8) // 8
+            ad = struct.unpack_from("<" + "Q" * nb, ka, 0); n, = struct.unpack_from("<i", ka, 8 * nb)
+            f(mem, ad, n)
+        k.label, k.ms = label, ms
+        return k
+    add = lambda c: lambda mem, ad, n: mem.__setitem__(slice(ad[1], ad[1] + n), ((mem[ad[0]:ad[0] + n].astype(np.int32) + c) % 256).astype(np.uint8))
+    tgt = lambda mem, ad, n: mem.__setitem__(slice(ad[2], ad[2] + n), ((mem[ad[0]:ad[0] + n].astype(np.int32) + mem[ad[1]:ad[1] + n]) % 256).astype(np.uint8))
+    n = 3000
+    mt, m1, m2 = meta(["m", "g", "out"]), meta(["x", "p"]), meta(["p", "m"])
+    spec = {"x": (n, "u8"), "p": (n, "zero"), "m": (n, "u8"), "g": (n, "u8"), "out": (n, "zero")}
+    host = {k: hr.fill(s, h, np.random.default_rng(3)) for k, (s, h) in spec.items()}
+    pre = [{"name": "P1", "fn": kern("P1", 1000.0, add(1)), "meta": m1, "alias": hr.bind_names(m1, None)[1], "scalars": {"n": n},
+            "grid": (1, 1, 1), "block": (32, 1, 1)},
+           {"name": "P2", "fn": kern("P2", 100.0, add(1)), "meta": m2, "alias": hr.bind_names(m2, None)[1], "scalars": {"n": n},
+            "grid": (1, 1, 1), "block": (32, 1, 1)}]
+    arms = [("A", kern("A", 1.0, tgt)), ("B", kern("B", 2.0, tgt))]
+    return n, mt, hr.bind_names(mt, None)[1], spec, host, pre, arms
+
+
+def guarded(check):
+    """run a check; an exception (the unchanged code has no --pre / --queued) is one FAIL line, not a crash of the whole file"""
+    try:
+        check()
+    except Exception as e:                                 # noqa: BLE001
+        ok(False, f"{check.__name__}: {type(e).__name__}: {e}")
+
+
+def seq_order_checks():
+    """1. order: with two predecessors and two arms every round is P1 P2 A P1 P2 B, in --sync and --queued, and only A / B carry
+    times. Recurrence (DESIGN servedseq 11-28): a sequence that timed the predecessor would report vsplit's 1.15 ms as the combine's."""
+    n, mt, at, spec, host, pre, arms = seq_setup()
+    for mode in ("sync", "queued"):
+        dev = FakeDev()
+        res, rc = hr.measure(dev, arms, mt, at, {"n": n}, spec, host, [], 1, reps=5, warmup=2, pre=pre, mode=mode)
+        clean = next(i for i, o in enumerate(dev.ops) if o[0] in ("enqueue", "timed"))
+        loop = [o[1] for o in dev.ops[clean:] if o[0] in ("enqueue", "timed", "launch")]
+        ok(loop == ["P1", "P2", "A", "P1", "P2", "B"] * 7, f"{mode}: every round (warm-up too) is P1 P2 A P1 P2 B ({loop[:8]})")
+        ok(res["times"] == {"A": [1.0] * 5, "B": [2.0] * 5}, f"{mode}: only the target is timed, never a predecessor ({res['times']})")
+        ok(res.get("mode") == mode, f"{mode}: the result names its timing mode ({res.get('mode')})")
+
+
+def seq_pair_checks():
+    """2. pairing: without --rotate the target reads the buffer its predecessor just wrote (the served pairing); with --rotate the
+    predecessors keep copy 0 and the target cycles copies 1..K-1, never 0. Recurrence: a 'detached' arm that silently read the fresh
+    partials would make the served-pairing and detached arms equal by construction (H-pred-data, DESIGN section 1)."""
+    import struct
+    n, mt, at, spec, host, pre, arms = seq_setup()
+    arms = arms[:1]
+    m_of = lambda dev, lab, off: [struct.unpack_from("<Q", p, off)[0] for k, l, p in dev.packets if l == lab and k != "launch"]
+    for mode in ("sync", "queued"):
+        dev = FakeDev()
+        hr.measure(dev, arms, mt, at, {"n": n}, spec, host, [], 1, reps=6, warmup=1, pre=pre, mode=mode)
+        tm, pm = set(m_of(dev, "A", 0)), set(m_of(dev, "P2", 8))
+        ok(len(tm) == 1 and tm == pm, f"{mode}, no rotation: the target's m is the address P2 wrote ({tm}, {pm})")
+        tb = dict((k, (s, h)) for k, (s, h) in spec.items() if k in ("m", "g", "out"))
+        rot, per, copies = hr.rotation_plan(tb, ["out"], 3 * 2 * n, producer=True)
+        ok((rot, copies) == (["m", "g"], 4), f"{mode}: the target's buffers rotate; 3 target copies + the producer's copy 0 ({rot}, {copies})")
+        dev = FakeDev()
+        res, _ = hr.measure(dev, arms, mt, at, {"n": n}, spec, host, rot, copies, reps=9, warmup=1, pre=pre, mode=mode)
+        tm, pm = m_of(dev, "A", 0), set(m_of(dev, "P2", 8))
+        addrs = sorted(set(tm) | pm)
+        seq = [addrs.index(a) for a in tm]
+        ok(len(pm) == 1 and addrs.index(next(iter(pm))) == 0, f"{mode}: the predecessors always bind copy 0 ({pm})")
+        ok(seq == [1 + j % 3 for j in range(10)] and not set(tm) & pm, f"{mode}: the target cycles copies 1..3, never 0 ({seq})")
+        ok(res["copy_order"]["A"] == [1 + j % 3 for j in range(1, 10)], f"{mode}: copy order recorded ({res['copy_order']})")
+
+
+def seq_failclosed_checks():
+    """3. fail closed: a --buf no launch binds; a predecessor missing a buffer; --pre-scalar / --pre-grid for a kernel not in --pre;
+    --pre-grid and --pre-workload together; a kernel given twice in --pre; --arm-buf beside --pre (an arm's own buffer the shared
+    predecessor never writes). Recurrence: E318's ablation that matched nothing ran and was timed as if it had."""
+    n, mt, at, spec, host, pre, arms = seq_setup()
+    launches = [("target", mt, at)] + [(p["name"], p["meta"], p["alias"]) for p in pre]
+    plan = hr.bind_plan(launches, spec)
+    ok(plan == {"target": ["m", "g", "out"], "P1": ["x", "p"], "P2": ["p", "m"]}, f"bind plan per launch ({plan})")
+    for what, call in (
+            ("a --buf no launch binds", lambda: hr.bind_plan(launches, {**spec, "z": (8, "zero")})),
+            ("a predecessor missing a buffer", lambda: hr.measure(FakeDev(), arms, mt, at, {"n": n}, {k: v for k, v in spec.items() if k != "x"},
+                                                                  host, [], 1, reps=1, warmup=0, pre=pre)),
+            ("--pre-scalar for a kernel not in --pre", lambda: hr.pre_options(["P1=a.hsaco"], [], [], ["P9:n=1"])),
+            ("--pre-grid for a kernel not in --pre", lambda: hr.pre_options(["P1=a.hsaco"], ["P9:1,1,1"], [], [])),
+            ("--pre-workload for a kernel not in --pre", lambda: hr.pre_options(["P1=a.hsaco"], [], ["P9:tokens=8"], [])),
+            ("--pre-grid and --pre-workload together", lambda: hr.pre_options(["P1=a.hsaco"], ["P1:1,1,1"], ["P1:tokens=8"], [])),
+            ("a kernel twice in --pre", lambda: hr.pre_options(["P1=a.hsaco", "P1=b.hsaco"], [], [], [])),
+            ("--pre without =OBJ", lambda: hr.pre_options(["P1"], [], [], [])),
+            ("--arm-buf beside --pre", lambda: hr.pre_options(["P1=a.hsaco"], [], [], [], arm_buf=["B:g=u8"]))):
+        try:
+            call(); ok(False, f"refused: {what}")
+        except SystemExit:
+            ok(True, f"refused: {what}")
+    po = hr.pre_options(["P1=a.hsaco", "P2=b.hsaco"], ["P2:4,1,1"], ["P1:tokens=8"], ["P1:n=3,k=2", "P2:n=4"])
+    ok([(p["name"], p["obj"], p["grid"], p["workload"], p["scalars"]) for p in po]
+       == [("P1", "a.hsaco", None, {"tokens": 8}, {"n": 3, "k": 2}), ("P2", "b.hsaco", (4, 1, 1), None, {"n": 4})],
+       f"pre options parsed in launch order ({po})")
+
+
+def seq_sync_checks():
+    """4. synchronisations in the timing loop: --queued at most one per 64 rounds (+ the warm-up's end and the final drain), --sync
+    one per launch; elapsed times read only after a sync. Recurrence (HRX-like E487, servedseq DESIGN section 0): the per-launch host
+    sync idled the GPU between launches, every failed harness reproduction ran with busy >= 50 % in 0 % of telemetry samples."""
+    import math
+    n, mt, at, spec, host, pre, arms = seq_setup()
+    for mode, warm, reps in (("queued", 10, 200), ("sync", 10, 200), ("queued", 0, 64)):
+        dev = FakeDev()
+        res, _ = hr.measure(dev, arms[:1], mt, at, {"n": n}, spec, host, [], 1, reps=reps, warmup=warm, pre=pre, mode=mode)
+        clean = next(i for i, o in enumerate(dev.ops) if o[0] in ("enqueue", "timed"))
+        syncs = sum(o[0] == "sync" for o in dev.ops[clean:])
+        cap = math.ceil((warm + reps) / 64) + 1 if mode == "queued" else warm + reps
+        ok(syncs <= cap if mode == "queued" else syncs == cap, f"{mode} {warm}+{reps} rounds: {syncs} syncs in the loop (cap {cap})")
+        ok(len(res["times"]["A"]) == reps and all(t == 1.0 for t in res["times"]["A"]), f"{mode}: {reps} target times, each the target's own")
+        ok(mode == "sync" or (res.get("warmup_s") is not None and res["warmup_s"] >= 0), f"{mode}: the warm-up's wall seconds reported ({res.get('warmup_s')})")
+
+
+def seq_clean_checks():
+    """5. clean launch: in sequence mode the target's clean launch runs after its predecessors', so --compare / --save see the target
+    reading the predecessors' output. Recurrence: a compare done on host-filled inputs while the timed loop reads produced ones."""
+    import numpy as np, tempfile
+    n, mt, at, spec, host, pre, arms = seq_setup()
+    with tempfile.TemporaryDirectory() as t:
+        res, rc = hr.measure(FakeDev(), arms, mt, at, {"n": n}, spec, host, [], 1, compare=["out:f32"], save=[f"out={t}/o"], reps=1,
+                             warmup=0, pre=pre, mode="queued")
+        out = np.fromfile(f"{t}/o.A.bin", np.uint8)
+        want = ((host["x"].astype(np.int32) + 2 + host["g"]) % 256).astype(np.uint8)
+        ok(np.array_equal(out, want), "the clean launch's out = (x + 2) + g: the target read P2's output, not the host fill of m")
+        ok(rc == 0 and any("B == A" in l for l in res["compare"]), f"--compare across arms after the predecessors ({res['compare']})")
+
+
 def arg_layout_checks():
     # Recurrence (HRX-like E534, 11-25): with --arg-names every hipcc code object failed with KeyError '.name' in the layout check,
     # which read the name of the hidden arguments that name_args leaves unnamed.
@@ -240,6 +402,8 @@ def main():
     cold_cache_checks()
     arm_checks()
     arg_layout_checks()
+    for check in (seq_order_checks, seq_pair_checks, seq_failclosed_checks, seq_sync_checks, seq_clean_checks):
+        guarded(check)
     if len(sys.argv) < 3:                                  # the checks below need a real program and its code objects
         print("(no PROGRAM.loom CODE_OBJECT_DIR: metadata, region and packer checks skipped)")
         sys.exit(1 if fails else 0)
@@ -351,6 +515,35 @@ def main():
             ok(r.returncode == 0 and "rotation: 4 copies" in r.stdout and "single: ['y']" in r.stdout, f"--rotate-bytes plans copies in a dry run ({r.stdout[-160:]!r})")
             r = subprocess.run(rb + ["--dry-run", "--rotate-bytes", "30000", "--mem-budget", "1e-12"], capture_output=True, text=True, env=env)
             ok(r.returncode != 0 and "free memory" in r.stderr, "the memory guard refuses through the CLI before any device")
+    # 8. sequence mode through the CLI on the served attention trio (dry run, no device): split and vsplit before the combine, one
+    #    buffer pool bound by name, the served grids; an unused buffer, an unknown --pre-scalar kernel and --sync with --queued refused.
+    #    Recurrence: the q267 step's arms bind the real kernels' names; a binding the unit fixture accepts but the CLI refuses (or the
+    #    reverse) would only show in the window.
+    trio = {k: os.path.join(objdir, k + ".hsaco") for k in ("g_attention_split", "g_attention_vsplit", "g_attention_combine")}
+    if all(os.path.exists(p) for p in trio.values()):
+        C, T = 81472, 8
+        seq = [sys.executable, os.path.join(H, "hsaco_run.py"), "--dry-run", "--loom", prog, "--kernel", "g_attention_combine",
+               "--workload", f"tokens={T}", "--scalar", f"tokens_arg={T},sliding=0",
+               "--pre", f"g_attention_split={trio['g_attention_split']}", "--pre", f"g_attention_vsplit={trio['g_attention_vsplit']}",
+               "--pre-scalar", f"g_attention_split:tokens={T},layer=0,sliding=0,context={C},pool={C}",
+               "--pre-scalar", f"g_attention_vsplit:tokens={T},layer=0,sliding=0,context={C},pool={C}",
+               "--buf", f"q={T * 6144 * 4}:f32u", "--buf", "info=128:zero", "--buf", "tiles=128:zero",
+               "--buf", f"origins={(10 + C // 16) * 4}:zero", "--buf", f"arena={33 * C * 1024}:zero",
+               "--buf", f"part_acc={T * 24 * 64 * 256 * 4}:f32u", "--buf", f"part_ml={T * 24 * 64 * 2 * 4}:zero",
+               "--buf", f"gate={T * 6144 * 4}:f32u", "--buf", f"out={T * 6144 * 4}:zero", "--write-only", "out",
+               f"live={trio['g_attention_combine']}"]
+        env = dict(os.environ); env.pop("HSACO_RUN_LEVEL_FILE", None)
+        r = subprocess.run(seq + ["--queued", "--rotate-bytes", str(70 << 20)], capture_output=True, text=True, env=env)
+        out = r.stdout
+        ok(r.returncode == 0 and "grid (8, 24, 1) x workgroup (32, 1, 1)" in out and "pre g_attention_split: grid (8, 4, 64)" in out
+           and "pre g_attention_vsplit: grid (8, 4, 64) x workgroup (192, 1, 1)" in out, f"the served trio binds and sizes as served ({(out + r.stderr)[-300:]!r})")
+        ok("producer copy 0" in out and "'part_acc'" in out.split("rotation:")[-1] and "arena" not in out.split("rotation:")[-1].split(";")[0],
+           "sequence rotation: the combine's buffers rotate (part_acc), the predecessors' own (arena) do not")
+        for what, extra, why in (("an unused --buf", ["--buf", "spare=64:zero"], "no launch binds"),
+                                 ("--pre-scalar for a kernel not in --pre", ["--pre-scalar", "g_x:a=1"], "not in --pre"),
+                                 ("--sync with --queued", ["--sync", "--queued"], "not allowed with")):
+            r = subprocess.run(seq + extra, capture_output=True, text=True, env=env)
+            ok(r.returncode != 0 and why in r.stdout + r.stderr, f"the CLI refuses {what}, saying '{why}' ({(r.stdout + r.stderr).strip().splitlines()[-1][:120]!r})")
     sys.exit(1 if fails else 0)
 
 
