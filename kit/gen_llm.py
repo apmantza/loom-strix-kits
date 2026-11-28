@@ -6473,6 +6473,8 @@ if __name__ == "__main__":
     import qg_split   # QG_SPLIT=1 (HRX-like static-1127/upsw): q / gate stored from the q GEMM's f16 m256 epilogue; unset: unchanged
     text = qg_split.apply(text, D)
     text = pf16_pad.apply(text)   # PF16_PAD (HRX-like E167); unset: unchanged
+    if os.environ.get("FLASH2_KV8_KVSEL", "1") != "1" and not (KV8 and os.environ.get("FLASH2_PF11", "0") == "1"):
+        sys.exit("FLASH2_KV8_KVSEL is set but kv8_late does not run (it needs KV8=1 and FLASH2_PF11=1)")
     if KV8:
         text = kv8_readers(text)
         if os.environ.get("FLASH2_PF11", "0") == "1":   # the prefill flash loop carries K(kt+1): keep its KV8 loads in flight
