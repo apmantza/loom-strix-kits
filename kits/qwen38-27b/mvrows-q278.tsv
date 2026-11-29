@@ -1,0 +1,13 @@
+# MV_ROWS_TABLE from HRX-like q278 r1 (11-29, served-form harness, 47 cases, E814), re-read offline in r2 with region = format x K x kind
+# family x band (<= 80 workgroups at R16 | bulk; a re-definition after seeing r1's data: q279's served lane ABBA is its test). A
+# region with >= 3 trusted shapes where one R beats R16 beyond the A/A floor (0.96 %) in both orders on every shape owns it; else 16.
+# Harness price 0.537 ms/step (static-1129/mvrows/q278/r2/summary-format.txt). Columns: fmt K kind tokens n rows
+iq4_nl  5120  single  8  10240  8
+iq4_nl  5120  single  8  17408  8
+q5_k    5120  single  8  10240  4
+q5_k    5120  single  8  12288  4
+q5_k    5120  single  8  17408  4
+q5_k    5120  single  8  6144   4
+q6_k    5120  single  8  10240  4
+q6_k    5120  single  8  17408  4
+q6_k    5120  single  8  6144   4
