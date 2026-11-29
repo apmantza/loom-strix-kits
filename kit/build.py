@@ -999,9 +999,9 @@ if DRAFT and DRAFT.get("gguf") and _cd and os.path.basename(_cd) != os.path.base
                         "override": f"DRAFTER / --drafter replaced cfg.json's {os.path.basename(_cd)}: depth from its tuning, the table not carried"}
 # What generated the programs (kit_source.py): the loom-skills commit of this kit and the Loom SDK. The model card
 # shows them; a kit made by apply_example.sh carries the commit in KIT_SOURCE.
-from kit_source import SDK_PIN, generator_stamp  # noqa: E402
+from kit_source import generator_stamp, sdk_pin  # noqa: E402
 bench["generator"] = generator_stamp()
-bench["sdk"] = dict(SDK_PIN)   # the SDK these programs need (loom-setup/scripts/sdk_pin.py reads it; a pin-less package means 0.1.0)
+bench["sdk"] = sdk_pin(bench["generator"]["hrx_loom"])   # the SDK the build ran under (loom-setup/scripts/sdk_pin.py reads it; a pin-less package means 0.1.0)
 if RESOLVED["dirty"]:   # registered choices the caller set in the environment: not reproducible from the knowledge base
     bench["generator"]["dirty_choices"] = RESOLVED["dirty"]
 bench["resolved"] = {k: v for k, v in RESOLVED.items() if k != "dirty"}

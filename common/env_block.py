@@ -12,7 +12,8 @@ Keys, in this order (a value that cannot be read is `unknown`, a setting that is
                               (reported by --diff, never counted: a text commit during a run changes nothing it executes, E773)
   kit_run                     the code a run executes: HEAD's tree ids of common/ and kits/, each '-dirty' when a tracked file
                               under it is modified (generators in kit/ are build-time: a package's program_sha256 covers them)
-  pkg.<name>.model_json_sha256, .program_sha256, .cmd   per --pkg: model.json's sha256, one over program/*.loom, its build line
+  pkg.<name>.model_json_sha256, .program_sha256, .cmd, .sdk   per --pkg: model.json's sha256, one over program/*.loom, its build
+                              line, and the hrx-loom version it pins (llm_config.json sdk; common/pkg_sdk.py: the SDK it is served by)
   gpu_perf_level, gpu_power_profile, gpu_power_cap_w, platform_profile   the GPU / platform power settings sysfs exposes
   device_file                 --device FILE[:PROFILE]: its name, the profile (else its default_profile) and a sha256 prefix
   cpu_governor, cpu_epp       the set of scaling governors and energy-performance preferences over all CPUs
@@ -32,6 +33,8 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import pkg_sdk  # noqa: E402  a package's pinned SDK
 CMDLINE_PREFIXES = ("amdgpu.", "ttm.", "iommu", "amd_iommu")
 DPKG = {"linux_firmware": ["linux-firmware"], "mesa": ["mesa-vulkan-drivers", "libgl1-mesa-dri", "mesa-libgallium"],
         "libdrm_amdgpu": ["libdrm-amdgpu1"]}
@@ -188,6 +191,7 @@ def pkg_lines(pkgs):
         out.append((f"pkg.{name}.model_json_sha256", guard(sha256, os.path.join(p, "model.json"))))
         out.append((f"pkg.{name}.program_sha256", guard(program_sha256, p)))
         out.append((f"pkg.{name}.cmd", guard(text, p + ".cmd")))
+        out.append((f"pkg.{name}.sdk", guard(pkg_sdk.pinned, p)))   # the hrx-loom it is served with (env.sh lsk_loom_serve), not $VENV's
     return out
 
 
