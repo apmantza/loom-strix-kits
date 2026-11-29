@@ -298,7 +298,8 @@ more bytes than Strata's' after checking only Strata's file; our generator's doc
 - Budget for SDK bugs on paths published ports never took; timebox and park with a compiler packet (Loom agent-driven-kernel-development.md, 'Reduce compiler blockers to standalone packets':
   minimized .loom, exact command, expected vs observed, provenance, report or ISA), checked against upstream main and existing issues,
   and a draft only until the owner approves posting (the published 27B port used the proposal-head copy with MTP only; DFlash plus our kernels hit a parser bug).
-- **Always read the SDK and its docs first**. Before designing around a compiler or runtime limit, and
+- **Always read the SDK and its docs first**, and go through loom-facilities.md's checklist (each line used / refuted / n/a /
+  unknown with the searches named; HRX-like E837: 7 of 15 'no Loom facility' claims were wrong). Before designing around a compiler or runtime limit, and
   always before filing an upstream issue or feature request, search the installed tag's docs (loom/docs/src: guide,
   workflows), op definitions (loom/py/loom/dialect) and source for the capability: `git grep` in an hrx-system checkout at the
   installed tag. ROCm/hrx-system#3491 asked for a scheduling fence that 0.2.0 already documents

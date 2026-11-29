@@ -6,7 +6,7 @@ description: Push a Loom-served LLM on AMD Strix Halo (gfx1151) toward the hardw
 # Loom on Strix Halo: toward the hardware limits
 
 Plain markdown for any coding agent. The rules are in rules.md (read sections 1, 2 and 6 first), the tools by step in tools.md, the device facts in
-devices/gfx1151.md, the traps in gotchas.md, what the Loom SDK offers our kernels in loom-0.2-seams.md, and the model's own
+devices/gfx1151.md, the traps in gotchas.md, what the Loom SDK offers our kernels in loom-0.2-seams.md, the facilities every design note checks in loom-facilities.md, and the model's own
 knowledge in kits/<kit>/NOTES.md. Commands below run from the repository root; `KIT` is a directory under kits/.
 Keep a log: one entry per try (what ran, where the data is, the result, the decision), refuted tries included.
 
