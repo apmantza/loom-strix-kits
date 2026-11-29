@@ -9,6 +9,7 @@ order, so different R makes a request's output depend on whether it was decoded 
 (consistency.py fails). MV_WG4 opts into that anyway (more c4 throughput: record it in the report).
 """
 import os
+import sys
 
 ADAPT = os.environ.get("MV_ADAPT", "1") not in ("", "0")
 WG1 = int(os.environ.get("MV_WG1", "4096")); WG4 = int(os.environ.get("MV_WG4", "128"))
@@ -28,7 +29,46 @@ def pick_r(n, K, TG):
     return R
 
 
-def iq_r(n, K, TG, sw=False):
+KINDS = {"single": 0, "swiglu": 1}   # table kinds -> iq_r's sw (a silu-store kernel takes its single-weight sibling's rows)
+
+
+def load_table(path):
+    """MV_ROWS_TABLE (A/B switch, open: HRX-like E800, kit mvrows-1129): per-shape rows of the 8-token int8-activation matvecs,
+    chosen at build time from a harness sweep (HRX-like q278). Lines: `fmt K kind tokens n rows` (whitespace-separated, '#'
+    comments). Refuses (exit) what it does not recognize: a malformed or duplicate line, a kind other than single / swiglu, rows
+    that do not divide n (the kernel assumes multiple_of(n, R) and launches n / R workgroups: a remainder is rows never written),
+    partials beyond 64 KiB of LDS. Returns {(fmt, K, sw, tokens, n): rows}."""
+    t = {}
+    for i, line in enumerate(open(path), 1):
+        f = line.split("#", 1)[0].split()
+        if not f:
+            continue
+        where = f"MV_ROWS_TABLE {path}:{i}"
+        if len(f) != 6 or f[2] not in KINDS or not all(x.isascii() and x.isdigit() for x in [f[1]] + f[3:]):
+            sys.exit(f"{where}: want 'fmt K kind tokens n rows' (kind single / swiglu, decimal integers), got {line.strip()!r}")
+        fmt, K, sw, tg, n, R = f[0], int(f[1]), KINDS[f[2]], int(f[3]), int(f[4]), int(f[5])
+        if not (K % 32 == 0 and 0 < K // 32 <= 1024 and 1 <= tg <= 16 and R >= 1 and n >= R and n % R == 0):
+            sys.exit(f"{where}: rows {R} must divide width {n} (K a multiple of 32 up to 32768, 1-16 tokens)")
+        if (K // 32 + 31) // 32 * R * tg * (2 if sw else 1) * 4 > 65536:
+            sys.exit(f"{where}: {R} rows x {tg} tokens need more than 64 KiB of workgroup partials")
+        if (fmt, K, sw, tg, n) in t:
+            sys.exit(f"{where}: a second line for {fmt} K{K} {f[2]} t{tg} n{n}")
+        t[(fmt, K, sw, tg, n)] = R
+    return t
+
+
+TABLE = load_table(os.environ["MV_ROWS_TABLE"]) if os.environ.get("MV_ROWS_TABLE") else {}
+TABLE_HITS = set()   # the keys an iq_r lookup matched
+
+
+def unused_rows():
+    """The table lines no iq_r lookup matched (gen_llm refuses them once the program is generated: a line that reaches no launch,
+    e.g. a drafter width gen_llm cannot resolve, would otherwise pass as applied)."""
+    kind = {v: k for k, v in KINDS.items()}
+    return [f"{f} K{K} {kind[s]} t{tg} n{n} rows {R}" for (f, K, s, tg, n), R in sorted(TABLE.items()) if (f, K, s, tg, n) not in TABLE_HITS]
+
+
+def iq_r(n, K, TG, sw=False, fmt=None):
     """Rows per workgroup of the int8-activation (ACT_Q8) matvecs. A row's arithmetic does not depend on R (explicit
     ops, explicit butterfly), so R is free per variant without changing any result:
     - 8+ tokens: 16 rows (fewer activation reloads; Qwen3.8-27B 17408x5120 t16: 395 -> 368 us).
@@ -38,7 +78,8 @@ def iq_r(n, K, TG, sw=False):
       MV_Q8_R32=0 turns it off.
     - Pair kernels (sw == 2: attention q + gate, k + v in one launch): 16 rows, halved (down to 4) while fewer than
       32 row groups would remain. Muse-Glimmer t16 (interleaved, vs two single launches): q + gate 6656x4096
-      R16 -9 % (R32 -1 %), k + v 6656x256 R8 -36 % (R16 -16 %, R32 +52 %)."""
+      R16 -9 % (R32 -1 %), k + v 6656x256 R8 -36 % (R16 -16 %, R32 +52 %).
+    - MV_ROWS_TABLE=path (load_table): per-shape rows for single / swiglu kernels; fmt names the weight format."""
     R = pick_r(n, K, TG)
     if TG >= 8 and n and n % 16 == 0 and os.environ.get("MV_Q8_R16", "1") == "1":
         R = 16
@@ -52,6 +93,13 @@ def iq_r(n, K, TG, sw=False):
     if (TG >= 16 and n and n % 32 == 0 and (sw or K >= 8192) and K // 32 <= 1024 and lds <= 48 * 1024
             and os.environ.get("MV_Q8_R32", "1") == "1"):
         R = 32
+    if TABLE:   # MV_ROWS_TABLE: an exact (format, K, kind, tokens, width) line overrides the rule above (exact, as above)
+        if fmt is None:
+            sys.exit("MV_ROWS_TABLE: iq_r called without the weight format (each caller names it, so generator and tests agree)")
+        key = (fmt, K, int(sw), TG, n)
+        if key in TABLE:
+            TABLE_HITS.add(key)
+            return TABLE[key]
     return R
 
 

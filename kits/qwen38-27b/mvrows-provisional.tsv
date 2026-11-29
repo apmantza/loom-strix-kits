@@ -1,0 +1,12 @@
+# MV_ROWS_TABLE (kit/mv_rows.py): rows per workgroup of the 8-token int8 decode matvecs, per (format, K, kind, tokens, width).
+# PROVISIONAL (HRX-like E800 / q270, 11-29): R8 on the four bulk shapes q270 measured on live's served images, each faster than
+# live's R16 beyond the 0.80 % A/A floor in both orders (swiglu 0.965, up 0.975, down 0.970, iq4 0.981); every other shape keeps
+# the rule's 16 (the k / v width 1,024 lost at R8: 1.061). One shape per line, not a region: rules 5 wants >= 3 winning shapes
+# per region, which q278's sweep decides (its summary writes the table that replaces this one). A silu-store kernel (SWMIX_EPI)
+# takes its single-weight sibling's rows (the q5_k / iq4_xs up lines reach g_mv_<fmt>_k5120_silu_t8_q8 too: not measured, q278).
+# Exact: a row's arithmetic does not depend on R (mv_rows.iq_r; E194; q270 exact.txt: every R arm == live's R16 byte for byte).
+# fmt   K      kind    tokens n      rows
+q5_k    5120   swiglu  8      17408  8
+q5_k    5120   single  8      17408  8
+q5_k    17408  single  8      5120   8
+iq4_xs  5120   single  8      17408  8

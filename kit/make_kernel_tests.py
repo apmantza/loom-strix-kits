@@ -25,6 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import kb_choices  # noqa: E402  the choices the model's kernels were generated with (resolved.env of the package, else resolved here)
 kb_choices.apply_for_tests(json.load(open(sys.argv[1])))
 from mv_rows import pick_r, iq_r, flash2_deep_from  # noqa: E402
+import mv_rows  # noqa: E402  (MV_ROWS_TABLE: the widths its lines set)
 from gen_gemm import HELPER as GEMM_HELPER  # noqa: E402
 from gen_gemm_rdna4 import f16o_swiglu as _f16o_on  # noqa: E402  formats with no 256-row (_m256) GEMM
 ACT_Q8 = os.environ.get("ACT_Q8", "1") == "1"   # gen_llm.py's default: int8 activations for these formats
@@ -324,9 +325,9 @@ for name, K in todo:
             xs = rng.standard_normal((tg, K)).astype(np.float32); y = q8_ref(xs).astype(np.float64) @ W.T.astype(np.float64)
             tag = name.replace(".", "_") + f"_q8_t{tg}"
             save(tag + "_w", raw(name)); save(tag + "_x", xs); save(tag + "_y", y.astype(np.float32))
-            _R = iq_r(n, K, tg)   # gen_llm.py mv_name's rule
+            _R = iq_r(n, K, tg, fmt=fmt)   # gen_llm.py mv_name's rule
             kern = f"g_mv_{fmt}_k{K}" + (f"_t{tg}" if tg > 1 else "") + "_q8" + (f"_r{_R}" if _R != 16 else "")
-            _R1 = iq_r(n, K, 1)
+            _R1 = iq_r(n, K, 1, fmt=fmt)
             k1 = f"g_mv_{fmt}_k{K}_q8" + (f"_r{_R1}" if _R1 != 16 else "")
             # verify == decode: the multi-token variant must round every token exactly as the 1-token kernel
             # (run here over the same tg tokens) does
@@ -405,7 +406,7 @@ for li in range(cfg["layers"]):
                 xs = rng.standard_normal((tg, K)).astype(np.float32); y = q8_ref(xs).astype(np.float64) @ W.T.astype(np.float64)
                 tag = name.replace(".", "_") + f"_q8_t{tg}"
                 save(tag + "_w", raw(name)); save(tag + "_x", xs); save(tag + "_y", y.astype(np.float32))
-                _R = iq_r(n, K, tg); kern = f"g_mv_{fmt}_k{K}" + (f"_t{tg}" if tg > 1 else "") + "_q8" + (f"_r{_R}" if _R != 16 else "")
+                _R = iq_r(n, K, tg, fmt=fmt); kern = f"g_mv_{fmt}_k{K}" + (f"_t{tg}" if tg > 1 else "") + "_q8" + (f"_r{_R}" if _R != 16 else "")
                 wt = ty(raw(name)); sd, sa, st = split_w(name, tag)
                 cases.append(f"""check.case public @mv_{tag} {{
   %n = check.literal value({n}) : index
@@ -476,7 +477,7 @@ if ACT_Q8 and _g is not None:
         save("sw_g", raw(gn)); save("sw_u", raw(un)); gt, ut = ty(raw(gn)), ty(raw(un))
         for tg in (8, 16):
             _swx = rng.standard_normal((tg, H)).astype(np.float32); save(f"sw_x{tg}", _swx)
-            R1, Rt = iq_r(n, H, 1, True), iq_r(n, H, tg, True)
+            R1, Rt = iq_r(n, H, 1, True, fmt=fmt), iq_r(n, H, tg, True, fmt=fmt)
             k1 = f"g_mv_{fmt}_k{H}_swiglu_q8" + (f"_r{R1}" if R1 != 16 else "")
             kt = f"g_mv_{fmt}_k{H}_swiglu_t{tg}_q8" + (f"_r{Rt}" if Rt != 16 else "")
             sig = f"[index, index](index, index, i32, tensor<{tg}x{2 * H}xi8>, {gt}, {ut}, tensor<{tg}x{n}xf32>)"
@@ -511,7 +512,7 @@ if ACT_Q8 and _g is not None:
         xs = rng.standard_normal((1, H)).astype(np.float32); xq = q8_ref(xs).astype(np.float64)
         ysw = ffn_act(xq @ deq(gn).T.astype(np.float64)) * (xq @ deq(un).T.astype(np.float64))
         save("sw_x1", xs); save("sw_y1", ysw.astype(np.float32))
-        R1 = iq_r(n, H, 1, True)
+        R1 = iq_r(n, H, 1, True, fmt=fmt)
         k1 = f"g_mv_{fmt}_k{H}_swiglu_q8" + (f"_r{R1}" if R1 != 16 else "")
         cases.append(f"""check.case public @mvsw_ref_t1 {{
   %n = check.literal value({n}) : index
@@ -563,7 +564,7 @@ for pa, pb in (("attn_q", "attn_gate"), ("attn_k", "attn_v")):
     save(f"pr_{pa}_a", raw(an)); save(f"pr_{pa}_b", raw(bn)); at, bt = ty(raw(an)), ty(raw(bn))
     for tg in (8, 16):
         save(f"pr_{pa}_x{tg}", rng.standard_normal((tg, H)).astype(np.float32))
-        R1, Rt = iq_r(n, H, 1), iq_r(n, H, tg, 2)
+        R1, Rt = iq_r(n, H, 1, fmt=fmt), iq_r(n, H, tg, 2, fmt=fmt)
         k1 = f"g_mv_{fmt}_k{H}_q8" + (f"_r{R1}" if R1 != 16 else "")
         kt = f"g_mv_{fmt}_k{H}_pair_t{tg}_q8" + (f"_r{Rt}" if Rt != 16 else "")
         s1 = f"[index, index](index, index, i32, tensor<{tg}x{2 * H}xi8>, {at}, tensor<{tg}x{n}xf32>)"
@@ -3448,13 +3449,13 @@ def prep_cases(nm, up, fmt, K, n, W, U, tag0, seen_mv):
     sw = "_swiglu" if up else ""
     sig = lambda tg: (f"[index, index](index, index, i32, tensor<{tg}x{2 * K}xi8>, {', '.join(wq_tys)}, tensor<{tg}x{n}xf32>)")
     nr = n if n == H else None   # the drafter's own widths take R = 16 (not in gen_llm's NVAL)
-    R1 = iq_r(nr, K, 1, bool(up))
+    R1 = iq_r(nr, K, 1, bool(up), fmt="q8_0")
     k1 = f"g_mv_q8_0_k{K}{sw}_q8" + (f"_r{R1}" if R1 != 16 else "")
     for tg in (1, 4, 8, 16):
         xs = rng.standard_normal((tg, K)).astype(np.float32); xr = q8_ref(xs).astype(np.float64)
         y = ffn_act(xr @ Wq.T) * (xr @ Uq.T) if up else xr @ Wq.T
         tag = f"{tag0}_prep_t{tg}"; save(tag + "_x", xs); save(tag + "_y", y.astype(np.float32))
-        Rt = iq_r(nr, K, tg, bool(up))
+        Rt = iq_r(nr, K, tg, bool(up), fmt="q8_0")
         kt = f"g_mv_q8_0_k{K}{sw}" + (f"_t{tg}" if tg > 1 else "") + "_q8" + (f"_r{Rt}" if Rt != 16 else "")
         same = (f"""  %y1 = check.generate.fill value(0.0) : tensor<{tg}x{n}xf32>
   kernel.launch @{k1}[%n, %t](%n, %t, %acc, %xq, {", ".join(wq_args)}, %y1) : {sig(tg)}
@@ -5220,16 +5221,17 @@ def cover_sources():
     return _COVER_SRC
 
 
-def mv_cover_pick(m):
+def mv_cover_pick(m, want_n=None):
     """(tensor source, tensor, its pair tensor or None, output width) of a model tensor whose shape the rows rule maps to
-    matvec MV_NAME match M (else one of its format and K: the fallback), or None."""
+    matvec MV_NAME match M (else one of its format and K: the fallback), or None. WANT_N: only a tensor of that output width
+    (no fallback)."""
     fmt, K, kind, q8 = m["fmt"], int(m["K"]), m["kind"] or "", bool(m["q8"])
     tg = int(m["tg"] or 1)
     R = int(m["R"] or 16)
     sw = {"": 0, "_swiglu": 1, "_pair": 2}[kind]
 
     def rule(n):
-        return iq_r(n, K, tg, sw) if q8 else pick_r(n, K, tg)
+        return iq_r(n, K, tg, sw, fmt=fmt) if q8 else pick_r(n, K, tg)
     pairs = {"_swiglu": (("ffn_gate", "ffn_up"),), "_pair": (("attn_q", "attn_gate"), ("attn_k", "attn_v"))}
     pick = fallback = None
     for src, layers in cover_sources():
@@ -5251,13 +5253,15 @@ def mv_cover_pick(m):
             if t_.tensor_type.name.lower() != fmt or len(t_.shape) != 2 or int(t_.shape[0]) != K:
                 continue
             n = int(t_.shape[1])
+            if want_n is not None and n != want_n:
+                continue
             if rule(n) == R:
                 pick = (src, an, bn, n)
                 break
             fallback = fallback or (src, an, bn, n)
         if pick:
             break
-    return pick or fallback   # a launch whose width is symbolic (gen_llm NVAL, e.g. the GDN heads) keeps the default rows
+    return pick or (fallback if want_n is None else None)   # a launch whose width is symbolic (gen_llm NVAL, e.g. the GDN heads) keeps the default rows
 
 
 def mv_cover_case(kern, m, crng):
@@ -5402,7 +5406,7 @@ if True:   # coverage: a case for every kernel the package launches
         gn, un = f"blk.{li}.ffn_gate.weight", f"blk.{li}.ffn_up.weight"
         fg, n = T[gn].tensor_type.name.lower(), int(T[un].shape[1])
         def nm(f, sfx):   # gen_llm.mv_name for an int8 kernel: rows from iq_r with the single-weight rule
-            R = iq_r(n, K, tg, False)
+            R = iq_r(n, K, tg, False, fmt=f)
             return f"g_mv_{f}_k{K}{sfx}" + (f"_t{tg}" if tg > 1 else "") + "_q8" + (f"_r{R}" if R != 16 else "")
         kg, ku = nm(fg, ""), nm(fu, "")
         assert nm(fu, "_silu") == _k, f"swmix: {_k} is not the rows rule's name ({nm(fu, '_silu')})"
@@ -5513,29 +5517,35 @@ def width_eq_cases():
         if pick is None:
             print(f"width_eq: no {fmt} tensor with K={K} for {k16}")
             continue
-        src, an, bn, n = pick
-        R8 = iq_r(n, K, 8, sw) if q8 else pick_r(n, K, 8)
-        k8 = f"g_mv_{fmt}_k{K}{kind}_t8" + ("_q8" if q8 else "") + (f"_r{R8}" if R8 != 16 else "")
-        if k8 not in exp or n % 16:
-            print(f"width_eq: {k16}: no t8 sibling {k8} exported (width {n})")
-            continue
-        tag = f"weq_{k16}"
-        halves(tag, wr.standard_normal((16, K)).astype(np.float32), 3)
-        decl, wargs, wtys = weight(src, an, "wa")
-        if bn:
-            d2, a2, t2 = weight(src, bn, "wb"); decl += d2; wargs += ", " + a2; wtys += ", " + t2
-        X = lambda r: f"tensor<{r}x{K}xf32>"
-        XQ = (lambda r: f"tensor<{r}x{2 * K}xi8>") if q8 else X
-        Y = lambda r: f"tensor<{r}x{n}xf32>"
-        body = f"  %n = check.literal value({n}) : index\n  %k = check.literal value({K}) : index\n  %acc = check.literal value(0) : i32\n" + decl
-        for v, r in (("", 16), ("a", 8), ("b", 8)):
-            tv = "%t16" if r == 16 else "%t8"
-            body += (f'  %x{v} = check.file.read.npy path("{tag}_x{v}.npy") : {X(r)}\n  %y{v} = check.generate.fill value(0.0) : {Y(r)}\n'
-                     + (f"  %xq{v} = check.generate.fill value(0) : {XQ(r)}\n"
-                        f"  kernel.launch @g_quant_q8[{tv}, %k]({tv}, %k, %x{v}, %xq{v}) : [index, index](index, index, {X(r)}, {XQ(r)})\n" if q8 else "")
-                     + f"  kernel.launch @{k16 if r == 16 else k8}[%n, {tv}](%n, {tv}, %acc, %x{'q' if q8 else ''}{v}, {wargs}, %y{v}) : "
-                       f"[index, index](index, index, i32, {XQ(r)}, {wtys}, {Y(r)})\n")
-        add(tag, body + copy_cmp("y", n, Y(16), Y(8)), tag)
+        # MV_ROWS_TABLE (HRX-like E800): each 8-token width the table sets also meets the t16 kernel at that width (its t8 kernel's
+        # rows come from the table, the t16's from the rule): the exactness claim of a table row, at atol 0, on its own width.
+        # Recurrence it guards: a rows choice that changes a row's summation order (concurrent verify != solo, EXACT vs live).
+        widths = [pick] + [p_ for p_ in (mv_cover_pick(m, want_n=w_) for (f_, K_, s_, t_, w_) in sorted(mv_rows.TABLE)
+                                        if q8 and (f_, K_, s_, t_) == (fmt, K, sw, 8) and w_ != pick[3]) if p_]
+        for pick in widths:
+            src, an, bn, n = pick
+            R8 = iq_r(n, K, 8, sw, fmt=fmt) if q8 else pick_r(n, K, 8)
+            k8 = f"g_mv_{fmt}_k{K}{kind}_t8" + ("_q8" if q8 else "") + (f"_r{R8}" if R8 != 16 else "")
+            if k8 not in exp or n % 16:
+                print(f"width_eq: {k16}: no t8 sibling {k8} exported (width {n})")
+                continue
+            tag = f"weq_{k16}" + (f"_n{n}" if pick is not widths[0] else "")
+            halves(tag, wr.standard_normal((16, K)).astype(np.float32), 3)
+            decl, wargs, wtys = weight(src, an, "wa")
+            if bn:
+                d2, a2, t2 = weight(src, bn, "wb"); decl += d2; wargs += ", " + a2; wtys += ", " + t2
+            X = lambda r: f"tensor<{r}x{K}xf32>"
+            XQ = (lambda r: f"tensor<{r}x{2 * K}xi8>") if q8 else X
+            Y = lambda r: f"tensor<{r}x{n}xf32>"
+            body = f"  %n = check.literal value({n}) : index\n  %k = check.literal value({K}) : index\n  %acc = check.literal value(0) : i32\n" + decl
+            for v, r in (("", 16), ("a", 8), ("b", 8)):
+                tv = "%t16" if r == 16 else "%t8"
+                body += (f'  %x{v} = check.file.read.npy path("{tag}_x{v}.npy") : {X(r)}\n  %y{v} = check.generate.fill value(0.0) : {Y(r)}\n'
+                         + (f"  %xq{v} = check.generate.fill value(0) : {XQ(r)}\n"
+                            f"  kernel.launch @g_quant_q8[{tv}, %k]({tv}, %k, %x{v}, %xq{v}) : [index, index](index, index, {X(r)}, {XQ(r)})\n" if q8 else "")
+                         + f"  kernel.launch @{k16 if r == 16 else k8}[%n, {tv}](%n, {tv}, %acc, %x{'q' if q8 else ''}{v}, {wargs}, %y{v}) : "
+                           f"[index, index](index, index, i32, {XQ(r)}, {wtys}, {Y(r)})\n")
+            add(tag, body + copy_cmp("y", n, Y(16), Y(8)), tag)
 
     # the int8 head: 16 spans (one token each) vs 8 + 8; logits and argmax partials. _p40: the proposal head's Q4_0 copy of
     # the whole head (g_prep_<fmt>_q4_0 at load), made here from the head's own bytes
