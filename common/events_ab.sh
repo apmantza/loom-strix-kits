@@ -14,7 +14,7 @@
 # server, CONTAMINATED: HRX-like E415; or unknown), or its gpu line is not 'clean' (other GPU clients' engine time above 1 % of the
 # run's wall or another KFD process, GPU-CONTAMINATED: HRX-like E631; or unknown: no client record). AB_CPU_MAX: other CPU in cores above which a sample counts (default 3, as agent_ab).
 # Output: OUT/summary.md (lanes, then the environment section), OUT/env.md, OUT/starts.txt (each run's thermal start and memfrag),
-#   OUT/<n>-<package dir name without a 'pkg-' prefix>/: start.txt env.txt env.err env.diff mem.txt run.ireeprof run.req.json
+#   OUT/<n>-<package dir name without a 'pkg-' prefix>/: start.txt env.txt env.err env.diff mem.txt server.txt run.ireeprof run.req.json
 #   run.req.err tel.tsv tel.txt events.jsonl events.err
 # usage: events_ab.sh KIT OUTDIR LENGTH PKG [PKG ...]      (OUTDIR and PKG relative to WORK, or absolute)
 #   env EXPECT_TOKENS: the prompt tokens LENGTH is expected to serve (default LENGTH); a run more than 5 % off stops the script.
@@ -41,6 +41,8 @@ for p in "$@"; do
   lsk_serve_bg prof "$p" --device_profiling_mode=dispatch-events,executable-metadata --device_profiling_flush_interval_ms=5 \
     --device_profiling_output="$d/run.ireeprof"
   spid=$(cat "$STATE/prof.pid")
+  # the program the server runs (HRX-like Loom 0.3.0 port: each package by its own SDK, lsk_loom_serve); a step checks each arm's
+  readlink -f "/proc/$spid/exe" > "$d/server.txt" 2>/dev/null || echo unknown > "$d/server.txt"
   python3 "$H/gpu_telemetry.py" record "$d/tel.tsv" --pid "$spid" & TEL=$!   # the server's own CPU is not contamination
   "$PYTHON" "$H/profile_req.py" "http://127.0.0.1:$PORT" "$KIT_MODEL_ID" "$L" > "$d/run.req.json" 2> "$d/run.req.err" || die "events_ab STOP: request $p"
   kill $TEL 2>/dev/null; TEL=

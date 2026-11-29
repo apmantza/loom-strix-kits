@@ -114,13 +114,16 @@ run() {   # NAME [env ...]: one events_ab run over pkg-a, other, other, pkg-a in
     > "$T/$n.out" 2>&1; echo $? > "$T/$n.rc"
 }
 files() { (cd "$1" && find . -type f | sort | tr '\n' ' '); }
-RUNF="./env.diff ./env.err ./env.txt ./events.err ./events.jsonl ./mem.txt ./run.ireeprof ./run.req.err ./run.req.json ./start.txt ./tel.tsv ./tel.txt "
+RUNF="./env.diff ./env.err ./env.txt ./events.err ./events.jsonl ./mem.txt ./run.ireeprof ./run.req.err ./run.req.json ./server.txt ./start.txt ./tel.tsv ./tel.txt "
 
 run clean
 check "clean: exit 0, EVENTS_AB_DONE, no UNTRUSTED" "[ \$(cat $T/clean.rc) = 0 ] && grep -q EVENTS_AB_DONE $T/clean.out && ! grep -q UNTRUSTED $T/clean.out"
 check "run dirs named <n>-<package dir without 'pkg-'>" "[ \"\$(cd $T/work/clean && ls -d */ | tr '\n' ' ')\" = '1-a/ 2-other/ 3-other/ 4-a/ ' ]"
 check "every run leaves start, environment, memfrag, telemetry, request and events files" \
   "(for d in 1-a 2-other 3-other 4-a; do [ \"\$(files $T/work/clean/\$d 2>/dev/null)\" = \"$RUNF\" ] || exit 1; done)"
+# HRX-like Loom 0.3.0 port (11-29): an ABBA of two SDKs is an A/B only if each arm ran its own loom-serve; server.txt names the program
+check "server.txt: the program each run's server ran (/proc/PID/exe), not unknown" \
+  "for f in $T/work/clean/*/server.txt; do [ -s \$f ] && ! grep -q unknown \$f && [ -x \"\$(cat \$f)\" ] || exit 1; done"
 check "OUT holds summary.md, env.md, starts.txt" "[ \"\$(cd $T/work/clean && ls -p | grep -v / | tr '\n' ' ')\" = 'env.md starts.txt summary.md ' ]"
 check "starts.txt: one line per run, thermal start and memfrag" \
   "[ \$(wc -l < $T/work/clean/starts.txt) = 4 ] && grep -q '^1-a start: edge 40 C after [0-9]* s of cooling; memfrag order10 100' $T/work/clean/starts.txt"
