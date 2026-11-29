@@ -216,6 +216,10 @@ for f, k in (("draft_weights.loom", "policy"), ("head_weights.loom", "head_polic
         os.replace(os.path.join(gen, f), os.path.join(pkg, f))
         DRAFT[k] = f
         POLICIES.append(f)
+DRAFT_MM = None   # the stages' @llm.mm_from (gen_llm.py writes it when gen_draft.small_gemm ran; build_draft.patch_prepare binds it)
+if os.path.exists(os.path.join(gen, "draft_mm.json")):
+    DRAFT_MM = json.load(open(os.path.join(gen, "draft_mm.json")))
+    os.remove(os.path.join(gen, "draft_mm.json"))
 if os.path.exists(os.path.join(gen, "phead_main")):   # draft.propose.head_pieces: the proposal head's pieces are prepared by weights.loom
     os.remove(os.path.join(gen, "phead_main"))
     DRAFT["phead"] = "main"
@@ -852,7 +856,7 @@ for name in ("prepare", "control", "storage", "service"):
         vision_cfg = vision_encoder.config_st(cfg["vision"]) if cfg["vision"].get("source") == "safetensors" else vision_encoder.config(cfg["vision"]["mmproj"])
         text = build_vision.patch_control(text, custom_chat, cfg["vision"], vision_cfg)
     if DRAFT:   # speculative decoding glue (draft/build_draft.py)
-        text = {"prepare": lambda t: build_draft.patch_prepare(t, DRAFT, cfg), "storage": lambda t: build_draft.patch_storage(t, cfg, DRAFT),
+        text = {"prepare": lambda t: build_draft.patch_prepare(t, DRAFT, cfg, DRAFT_MM), "storage": lambda t: build_draft.patch_storage(t, cfg, DRAFT),
                 "control": lambda t: build_draft.patch_control(t, cfg, DRAFT)}.get(name, lambda t: t)(text)
     if name in ("storage", "control", "prepare") and os.environ.get("LLM_LOGITS", "1") == "0":   # choice feature.logits_export off: no logits readback in the package
         text = re.sub(r"(?s)\n?[ ]*// logits:begin\n.*?// logits:end\n", "\n", text)

@@ -6287,16 +6287,19 @@ if __name__ == "__main__":
         # ACT_Q8: the int8 matvec streams weights once per 16 tokens, so the GEMM takes over later (SPEC_MM_FROM).
         MTP_ONLY_Q8 = bool(MBLK_PREP or (PHEAD_ROWS and src_fmt(head_name) == "bf16")) and not TRUNK_Q8
         mm_from = int(os.environ.get("SPEC_MM_FROM", "17" if USED_MVQ and not MTP_ONLY_Q8 else "5"))
-        program = "\n".join(spec) if os.environ.get("SPEC_EXACT") == "1" else gen_draft.small_gemm("\n".join(spec), mm_from)
         # The drafter's catch-up (warm) program only feeds proposals, never the output, so it takes the GEMM from
         # DRAFT_MM_FROM tokens (4 drafting streams commit ~10 tokens per step: DFlash's 33280-wide fc on the f32 4-token
         # matvec re-read its weights per 4 tokens; Muse-Glimmer c4 epoch 161.5 -> 157.6 ms). Proposals keep the int8
-        # matvec (the GEMM from 5 there: 161.5 -> 173.4 ms).
+        # matvec (the GEMM from 5 there: 161.5 -> 173.4 ms). Both are the stages' @llm.mm_from (gen_draft.small_gemm),
+        # bound by prepare from draft_mm.json (build_draft.patch_prepare): warm stages take "warm", every other stage "spec".
+        if os.environ.get("SPEC_EXACT") == "1":
+            program = "\n".join(spec)
+        else:
+            program = gen_draft.small_gemm("\n".join(spec))
+            mm = {"spec": mm_from, "warm": int(os.environ.get("DRAFT_MM_FROM", "5"))}
+            assert all(1 <= v <= 8193 for v in mm.values()), f"SPEC_MM_FROM / DRAFT_MM_FROM out of @llm.mm_from's range 1..8193: {mm}"
+            open(os.path.join(out_dir, "draft_mm.json"), "w").write(json.dumps(mm))
         import re as _re
-        _wm = _re.search(r"command\.def public @llm_\w+_warm\(\).*?\n\}\n", program, _re.S)
-        if _wm and "%c5_mm = index.constant" in _wm.group(0):
-            program = program[:_wm.start()] + _re.sub(r"%c5_mm = index\.constant \d+ : index", "%c5_mm = index.constant "
-                      + os.environ.get("DRAFT_MM_FROM", "5") + " : index", _wm.group(0), count=1) + program[_wm.end():]
         spec_kernels = gen_draft.kernels(gfacts)
         if gen_draft.DRAFT["kind"] == "mtp" and "phead" in gfacts:
             spec_kernels += prep_weights.library({e[:2] for e in HPREP.values()})

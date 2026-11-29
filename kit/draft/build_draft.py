@@ -78,8 +78,12 @@ def _bind(stage, sources, draft_policy=False, head_policy=True):
                    for i, src in enumerate(sources))
 
 
-def patch_prepare(text, draft, cfg):
+def patch_prepare(text, draft, cfg, mm=None):
+    """mm: gen_llm's draft_mm.json ({"spec": N, "warm": N}) when the programs read @llm.mm_from (gen_draft.small_gemm):
+    every stage binds it, the catch-up (warm) stages to "warm", the others to "spec"; None (SPEC_EXACT) binds nothing."""
     set_gates(cfg)
+    mm_bind = (lambda stage, which: f"{' ' * (8 if stage == 'gvstage' else 6)}func.call @config_i64(%{stage}, %mm_from_key, %mm_{which}) : (i32, buffer, i64)\n") \
+        if mm else (lambda stage, which: "")
     gate_fill = ""
     if OCC_MIN or CTX_MAX:   # shape index + 1 of the (s tokens, s spans) packing, for the occupancy gate
         gate_fill = f"""      %same_shape = scalar.cmpi eq, %tokens, %spans : i64
@@ -102,7 +106,7 @@ def patch_prepare(text, draft, cfg):
         func.call @config_i64(%gvstage, %spans_key, %spans) : (i32, buffer, i64)
         func.call @config_i64(%gvstage, %width_key, %width) : (i32, buffer, i64)
         func.call @config_i64(%gvstage, %gated_key, %gated_on) : (i32, buffer, i64)
-        func.call @parameter(%gvstage, %c0_i32, %c0_source, %checkpoint, %policy) : (i32, i32, i32, i32, buffer)
+{mm_bind("gvstage", "spec")}        func.call @parameter(%gvstage, %c0_i32, %c0_source, %checkpoint, %policy) : (i32, i32, i32, i32, buffer)
         %gate_shift = scalar.constant 8 : i32
         %gv_high = scalar.shli %gvstage, %gate_shift : i32
         %gate_tag = scalar.ori %gate_idx1, %gv_high : i32
@@ -130,7 +134,7 @@ global.rodata.def @epoch_spans_key = bytes("{hx("llm.epoch_spans")}")
 
 global.rodata.def @epoch_tokens_key = bytes("{hx("llm.epoch_tokens")}")
 
-// "draft"
+{f'// "llm.mm_from"{chr(10)}global.rodata.def @mm_from_key = bytes("{hx("llm.mm_from")}"){chr(10)}{chr(10)}' if mm else ""}// "draft"
 global.rodata.def @draft_scope = bytes("{hx("draft")}")
 {f'{chr(10)}// "{draft["policy"]}"{chr(10)}global.rodata.def @draft_policy_name = bytes("{hx(draft["policy"])}"){chr(10)}' if draft.get("policy") else ""}{f'{chr(10)}// "{draft["head_policy"]}"{chr(10)}global.rodata.def @head_policy_name = bytes("{hx(draft["head_policy"])}"){chr(10)}' if draft.get("head_policy") else ""}
 // "weights.loom"''')
@@ -156,7 +160,11 @@ global.rodata.def @draft_scope = bytes("{hx("draft")}")
   %gated_key = global.load @gated_key : buffer
   %gated_off = scalar.constant 0 : i64
   %gated_on = scalar.constant 1 : i64
-""")
+{f"  %mm_from_key = global.load @mm_from_key : buffer{chr(10)}  %mm_spec = scalar.constant {mm['spec']} : i64{chr(10)}  %mm_warm = scalar.constant {mm['warm']} : i64{chr(10)}" if mm else ""}""")
+    if mm:   # the target's own (advance) stages
+        text = _sub(text, "    func.call @config_i64(%stage, %spans_key, %spans) : (i32, buffer, i64)\n",
+                    "    func.call @config_i64(%stage, %spans_key, %spans) : (i32, buffer, i64)\n"
+                    "    func.call @config_i64(%stage, %mm_from_key, %mm_spec) : (i32, buffer, i64)\n")
     head_pol = "  %head_policy = global.load @head_policy_name : buffer\n" if draft.get("head_policy") else ""
     draft_source = ("  // the drafter checkpoint (card parameter scope \"draft\")\n  %draft_scope = global.load @draft_scope : buffer\n"
                     "  %draft_source = func.call @source_scope(%draft_scope) : (buffer) -> (i32)\n"
@@ -196,7 +204,7 @@ global.rodata.def @draft_scope = bytes("{hx("draft")}")
       func.call @config_i64(%pstage, %width_key, %width) : (i32, buffer, i64)
       func.call @config_i64(%pstage, %epoch_spans_key, %span_capacity) : (i32, buffer, i64)
       func.call @config_i64(%pstage, %epoch_tokens_key, %maximum) : (i32, buffer, i64)
-{_bind("pstage", psrc, bool(draft.get("policy")), bool(draft.get("head_policy")))}
+{mm_bind("pstage", "spec")}{_bind("pstage", psrc, bool(draft.get("policy")), bool(draft.get("head_policy")))}
       %initial = index.cmp eq, %level, %c0 : index
       %next_first = scf.select %initial, %pstage, %first : i32
       scf.yield %next_first : i32
@@ -212,14 +220,14 @@ global.rodata.def @draft_scope = bytes("{hx("draft")}")
       func.call @config_i64(%vstage, %spans_key, %spans) : (i32, buffer, i64)
       func.call @config_i64(%vstage, %width_key, %width) : (i32, buffer, i64)
       func.call @config_i64(%vstage, %gated_key, %gated_off) : (i32, buffer, i64)
-      func.call @parameter(%vstage, %c0_i32, %c0_source, %checkpoint, %policy) : (i32, i32, i32, i32, buffer)
+{mm_bind("vstage", "spec")}      func.call @parameter(%vstage, %c0_i32, %c0_source, %checkpoint, %policy) : (i32, i32, i32, i32, buffer)
       view.store %vstage, %verify_view[%i] : i32, view<[%count]xi32>
       %wstage = func.call @stage(%warm_root, %tag) : (buffer, i64) -> (i32)
       func.call @config_i64(%wstage, %context_key, %context) : (i32, buffer, i64)
       func.call @config_i64(%wstage, %pool_key, %pool) : (i32, buffer, i64)
       func.call @config_i64(%wstage, %tokens_key, %tokens) : (i32, buffer, i64)
       func.call @config_i64(%wstage, %spans_key, %spans) : (i32, buffer, i64)
-{_bind("wstage", wsrc, bool(draft.get("policy")), bool(draft.get("head_policy")))}
+{mm_bind("wstage", "warm")}{_bind("wstage", wsrc, bool(draft.get("policy")), bool(draft.get("head_policy")))}
       view.store %wstage, %warm_view[%i] : i32, view<[%count]xi32>
 {gate_fill}    }}
     %draft_at = index.constant {PROPOSE_FIRST} : offset
