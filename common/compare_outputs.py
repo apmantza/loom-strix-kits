@@ -19,6 +19,27 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import checks  # noqa: E402  loop flag
 
 
+# Draft counters one side may lack: hrx-loom 0.3.0 drops draft_proposed_tokens from /metrics once an ABI 1 controller (ours, service
+# "version": 1, which publishes no %proposal_counts) completes an epoch (hrx-system v0.3.0 loom/src/loom/service/text/statistics.c:60,
+# serve/service/text/telemetry.c:239). 0.2.0 reported it as verify steps x draft depth; with equal texts, equal accepted inputs give
+# equal verify steps (output tokens = steps + accepted), so the accepted count still checks the drafter across the two SDKs.
+CROSS_SDK_ABSENT = {"draft_proposed_tokens"}
+
+
+def drafts_equal(da, db):
+    """(equal, note): equal dicts, or dicts that differ only by a CROSS_SDK_ABSENT key missing on one side, both carry
+    draft_accepted_inputs, and every shared key is equal. Anything else differs (fails closed)."""
+    if da == db:
+        return True, ""
+    if not isinstance(da, dict) or not isinstance(db, dict):
+        return False, ""
+    only = set(da) ^ set(db)
+    if only - CROSS_SDK_ABSENT or "draft_accepted_inputs" not in da or "draft_accepted_inputs" not in db:
+        return False, ""
+    shared = sorted(set(da) & set(db))
+    return all(da[k] == db[k] for k in shared), f"  (compared {', '.join(shared)}; {', '.join(sorted(only))} on one side only: Loom 0.3.0 ABI 1)"
+
+
 def diff(A, B, text_only=False, out=print):
     """True when every prompt's text AND draft counters match (text_only: text alone). Recurrence (retro 11-22): --diff exited 0
     with different draft counters; q81 and q87 checked drafts by hand, and E170's drafter break showed only in drafts."""
@@ -29,8 +50,9 @@ def diff(A, B, text_only=False, out=print):
         same += eq
         pfx = next((i for i, (p, q) in enumerate(zip(x, y or "")) if p != q), min(len(x), len(y or ""))) if not eq else "-"
         da, db = A[name].get("draft"), B.get(name, {}).get("draft")
-        dsame += da == db
-        out(f"{name:6s} prompt {A[name]['prompt_tokens']} tok  identical={eq}  first diff at char {pfx}  draft A {da} B {db}{'' if da == db else '  DRAFTS DIFFER'}{'  LOOP(A)' if checks.is_loop(x) else ''}{'  LOOP(B)' if checks.is_loop(y or '') else ''}")
+        deq, dnote = drafts_equal(da, db)
+        dsame += deq
+        out(f"{name:6s} prompt {A[name]['prompt_tokens']} tok  identical={eq}  first diff at char {pfx}  draft A {da} B {db}{dnote if deq else '  DRAFTS DIFFER'}{'  LOOP(A)' if checks.is_loop(x) else ''}{'  LOOP(B)' if checks.is_loop(y or '') else ''}")
     out(f"IDENTICAL {same}/{len(A)}  DRAFTS EQUAL {dsame}/{len(A)}")
     return same == len(A) and (text_only or dsame == len(A))
 
@@ -45,11 +67,16 @@ def planted(ref, text_only=False):
         c[name]["text"] = t[:i] + ("#" if t[i:i + 1] != "#" else "%") + t[i + 1:] if t else "#"
         yield f"{name} text char {i}", c
         if not text_only:
-            c = copy.deepcopy(ref)
-            d = c[name].get("draft") or {}
-            k = next(iter(d), "planted")
-            c[name]["draft"] = dict(d, **{k: (d.get(k) or 0) + 1})
-            yield f"{name} draft {k}", c
+            d = ref[name].get("draft") or {}
+            for k in (list(d) or ["planted"]):   # every counter, so no key goes uncompared
+                c = copy.deepcopy(ref)
+                c[name]["draft"] = dict(d, **{k: (d.get(k) or 0) + 1})
+                yield f"{name} draft {k}", c
+            if set(d) & CROSS_SDK_ABSENT and "draft_accepted_inputs" in d:   # the cross-SDK form must still see an accepted change
+                c = copy.deepcopy(ref)
+                c[name]["draft"] = {k: v for k, v in d.items() if k not in CROSS_SDK_ABSENT}
+                c[name]["draft"]["draft_accepted_inputs"] = d["draft_accepted_inputs"] + 1
+                yield f"{name} draft accepted (one side without {', '.join(sorted(set(d) & CROSS_SDK_ABSENT))})", c
 
 
 def control(ref, text_only=False):

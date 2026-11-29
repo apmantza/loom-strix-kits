@@ -203,6 +203,8 @@ def run(k, own):
         dc1 = server_draft_counters(a.url)
         row["draft_acc"] = acceptance_between(dc0, dc1)
         row["draft_proposed"] = dc1.get("draft_proposed_tokens", 0) - dc0.get("draft_proposed_tokens", 0)
+        # accepted drafts counted directly: Loom 0.3.0 drops draft_proposed_tokens for an ABI 1 package (HRX-like 0.3.0 port, 11-29)
+        row["draft_accepted"] = dc1.get("draft_accepted_inputs", 0) - dc0.get("draft_accepted_inputs", 0)
     return row, reply
 
 

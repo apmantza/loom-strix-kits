@@ -22,11 +22,32 @@ import os
 import subprocess
 import sys
 
-# The SDK the kit's programs need: written to llm_config.json "sdk" (the schema of loom-setup/scripts/sdk_pin.py). 0.2.0rc1 is a GitHub
-# release (not on PyPI): the wheel is pinned by sha256 and the commit is the v0.2.0rc1 tag of ROCm/hrx-system.
-SDK_PIN = {"hrx_loom": "0.2.0", "source": "pypi",
-           "wheel_sha256": "5148f9e3a264af400ec4bae38bd7b06bf551d28cc33b7a61d67f7bcefa590438",
-           "hrx_system_sha": "0cd370f2baaa0cfef47cc23007f1a109906f8a52"}
+# The SDK the kit's programs need: written to llm_config.json "sdk" (the schema of loom-setup/scripts/sdk_pin.py), by sdk_pin():
+# the pin of the SDK the build runs under (hrx_loom_identity: $LOOM_ROOT/loom-install.json, else $VENV's dist-info). A package
+# names the SDK it was built and checked for, so a server picks its loom-serve from the package (common/env.sh lsk_sdk), not from
+# the caller's environment (HRX-like Loom 0.3.0 port, 11-29: one ABBA serves a 0.2.0 and a 0.3.0 package). Wheels are pinned by
+# their PyPI sha256 (manylinux), commits by the release tag of ROCm/hrx-system. An SDK outside this table stops the build; a
+# build with no SDK identity (no VENV, no LOOM_ROOT) gets DEFAULT_SDK, the version the kit's programs are checked on.
+SDK_PINS = {
+    "0.2.0": {"hrx_loom": "0.2.0", "source": "pypi",
+              "wheel_sha256": "5148f9e3a264af400ec4bae38bd7b06bf551d28cc33b7a61d67f7bcefa590438",
+              "hrx_system_sha": "0cd370f2baaa0cfef47cc23007f1a109906f8a52"},
+    "0.3.0": {"hrx_loom": "0.3.0", "source": "pypi",
+              "wheel_sha256": "6252bb0df262351175bdb2c4aaca22ffa63d80d791659aa4d2fa5c92a0af426f",
+              "hrx_system_sha": "e2c41a720363911c04606ce0f4417e2d55630352"},
+}
+DEFAULT_SDK = "0.2.0"
+
+
+def sdk_pin(identity=None):
+    """The SDK pin for a build under `identity` (hrx_loom_identity()'s value; default: this process's)."""
+    ident = hrx_loom_identity() if identity is None else identity
+    v = ident.get("hrx_loom") if isinstance(ident, dict) else None
+    if v is None:
+        return dict(SDK_PINS[DEFAULT_SDK])
+    if v not in SDK_PINS:
+        raise SystemExit(f"kit_source: no SDK pin for hrx-loom {v} (known: {', '.join(SDK_PINS)}); add its wheel sha256 and tag commit")
+    return dict(SDK_PINS[v])
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SKILL_REL = os.path.join("skills", "loom-port-llm")

@@ -1145,6 +1145,16 @@ if MV_SCHED:
     MV_SCHED_DEF = f"  %mvs_d = index.constant {MV_SCHED_D} : index\n  %mvs_u = index.constant {MV_SCHED_U} : index\n"
 else:
     MV_SCHED_POL = MV_SCHED_DEF = ""
+# SWMIX_EPI=1 (open A/B, HRX-like static-1127/swmix; default off): a layer whose ffn_gate and ffn_up formats differ runs its
+# int8 decode up projection as g_mv_<fmt>_k<K>_silu[_t<TG>]_q8: the up matvec unchanged (same R, grid, ops) except its store,
+# which reads the gate row the gate matvec just wrote and writes silu(gate) * up in place (g_silu_mul's ops in its order), so
+# g_silu_mul leaves the decode path (0.229 ms/step on pkg-e480). The GEMM path keeps the up GEMM + g_silu_mul. SwiGLU only.
+SWMIX_EPI = os.environ.get("SWMIX_EPI", "0")
+if SWMIX_EPI not in ("0", "1"):
+    sys.exit(f"SWMIX_EPI={SWMIX_EPI!r}: want 0 or 1")
+SWMIX_EPI = SWMIX_EPI == "1"
+if SWMIX_EPI and GELU:
+    sys.exit("SWMIX_EPI=1: the epilogue is SwiGLU's; this model's FFN is GEGLU")
 
 
 def bfly_slot(j, TG, base, name, perm):
@@ -1192,7 +1202,7 @@ def bfly_store(vals, p, store, presorted=False):
     return "\n".join(t)
 
 
-def _mv(fmt, K, R=16, TG=1, swiglu=False, suffix="", iq=False, pair=False, chunk=None):
+def _mv(fmt, K, R=16, TG=1, swiglu=False, suffix="", iq=False, pair=False, chunk=None, silu=False):
     """Decode matrix-vector: a workgroup covers one K row with one lane per
     32-value group (lanes = groups rounded up to a wave), R output rows and TG
     tokens. Each lane keeps its x group for the TG tokens in registers and
@@ -1200,16 +1210,18 @@ def _mv(fmt, K, R=16, TG=1, swiglu=False, suffix="", iq=False, pair=False, chunk
     token group and activations once per workgroup. Waves reduce with shuffles;
     one barrier folds the wave partials.
     pair (int8 only): two same-shape weights of one input (attention q + gate, k + v) in one launch, y = x W^T and
-    y2 = x W2^T, each row rounded exactly as the single-weight kernel rounds it (see PAIR_PROJ)."""
+    y2 = x W2^T, each row rounded exactly as the single-weight kernel rounds it (see PAIR_PROJ).
+    silu (int8 only, SWMIX_EPI): the single-weight kernel whose store is y = silu(y) * value in place (y holds the gate rows)."""
     groups = K // 32
     assert not pair or (iq and not swiglu and groups <= 1024)
+    assert not silu or (iq and not swiglu and not pair and groups <= 1024 and fmt not in SPLIT)
     if groups > 1024:
         return mv_wide(fmt, K, R, TG, swiglu, suffix)
     lanes = (groups + 31) // 32 * 32
     waves = lanes // 32
     rb = row_bytes(fmt, K)
     nw = 2 if swiglu or pair else 1
-    name = f"g_mv_{fmt}_k{K}" + ("_swiglu" if swiglu else "_pair" if pair else "") + (f"_t{TG}" if TG > 1 else "") + ("_q8" if iq else "") + suffix
+    name = f"g_mv_{fmt}_k{K}" + ("_swiglu" if swiglu else "_pair" if pair else "_silu" if silu else "") + (f"_t{TG}" if TG > 1 else "") + ("_q8" if iq else "") + suffix
     # int8 variants above MV_CHUNK tokens run the token chunks one after another in the workgroup: registers stay at
     # the chunk's level and later chunks re-read this workgroup's weight rows from cache, not DRAM.
     CHK = min(TG, chunk or int(os.environ.get("MV_CHUNK", "16"))) if iq else TG   # chunks of 8 measured no faster
@@ -1404,7 +1416,18 @@ kernel.def export("{name}") @{name}(%n: index, %tokens: index) {{
       %value = scalar.mulf %silu, %t1 : f32""")
     else:
         L.append("      %value = scalar.addf %t0, %zero_f : f32")
-    L.append("""      %out_row = index.add %row_base, %rr : index
+    if silu:   # g_silu_mul's ops on (gate row, this row's value): s = g * logistic(g), then s * value
+        L.append("""      %out_row = index.add %row_base, %rr : index
+      %sl_tok = index.assume %tok_raw [lt(%tok_raw, %tokens)] : index
+      %sl_row = index.assume %out_row [lt(%out_row, %n)] : index
+      %sl_view = buffer.view %y[%zero] : buffer -> view<[%tokens]x[%n]xf32>
+      %sl_g = view.load %sl_view[%sl_tok, %sl_row] : view<[%tokens]x[%n]xf32> -> f32
+      %sl_sg = scalar.logisticf<afn> %sl_g : f32
+      %sl_s = scalar.mulf %sl_g, %sl_sg : f32
+      %sl_o = scalar.mulf %sl_s, %value : f32
+      view.store %sl_o, %sl_view[%sl_tok, %sl_row] : f32, view<[%tokens]x[%n]xf32>""")
+    else:
+        L.append("""      %out_row = index.add %row_base, %rr : index
       func.call @g_store_row(%y, %tokens, %n, %tok_raw, %out_row, %value, %accumulate) : (buffer, index, index, index, index, f32, i32)""")
     if pair:
         L.append("""      %value2 = scalar.addf %t1, %zero_f : f32
@@ -1417,17 +1440,17 @@ kernel.def export("{name}") @{name}(%n: index, %tokens: index) {{
     return "\n".join(L)
 
 
-def mv(fmt, K, R=16, TG=1, swiglu=False, suffix="", iq=False, pair=False):
+def mv(fmt, K, R=16, TG=1, swiglu=False, suffix="", iq=False, pair=False, silu=False):
     """_mv(), plus a gfx12 twin `<name>_rdna4` where gfx12 must differ. A full 1024-lane workgroup (K of 31745..32768)
     must fit 8 waves per SIMD (<=192 VGPRs); the 16-token int8 kernel needs 207-208, which gfx1201 rejects
     (AMDGPU/052). The twin takes the tokens in chunks of 8 (each token is computed independently, so the values are
     identical); the gfx11 kernel keeps its text. dual_target.py selects between them."""
-    text = _mv(fmt, K, R, TG, swiglu, suffix, iq, pair)
+    text = _mv(fmt, K, R, TG, swiglu, suffix, iq, pair, silu=silu)
     groups = K // 32
     if iq and TG == 16 and groups <= 1024 and (groups + 31) // 32 * 32 >= 1024 and \
             os.environ.get("LOOM_RDNA4", "1").strip().lower() not in ("0", "off", "no", "false"):
         name = re.search(r'kernel\.def export\("([^"]+)"\) @', text).group(1)
-        twin = _mv(fmt, K, R, TG, swiglu, suffix, iq, pair, chunk=8).replace(f'export("{name}") @{name}(', f'export("{name}_rdna4") @{name}_rdna4(')
+        twin = _mv(fmt, K, R, TG, swiglu, suffix, iq, pair, chunk=8, silu=silu).replace(f'export("{name}") @{name}(', f'export("{name}_rdna4") @{name}_rdna4(')
         text += "\n" + twin
     return text
 
@@ -4892,11 +4915,12 @@ import pf16_pad  # noqa: E402  PF16_PAD (HRX-like E167)
 def mv_name(fmt, kval, sw, n, TG, iq=False):
     nv = NVAL.get(n, None) if isinstance(n, str) else n
     R = pick_r(nv, kval, TG)
-    base = f"g_mv_{fmt}_k{kval}" + {1: "_swiglu", 2: "_pair"}.get(int(sw), "") + (f"_t{TG}" if TG > 1 else "")
+    base = f"g_mv_{fmt}_k{kval}" + {1: "_swiglu", 2: "_pair", 3: "_silu"}.get(int(sw), "") + (f"_t{TG}" if TG > 1 else "")
     if iq:
         # int8 variants: a row's arithmetic does not depend on R (explicit ops, explicit butterfly), so the 8/16-token
-        # kernels take more rows per workgroup (fewer activation reloads; mv_rows.iq_r)
-        R = iq_r(nv, kval, TG, sw)
+        # kernels take more rows per workgroup (fewer activation reloads; mv_rows.iq_r). sw 3 (SWMIX_EPI's silu store)
+        # keeps the single-weight kernel's rows, so its grid is the separate up matvec's.
+        R = iq_r(nv, kval, TG, False if sw == 3 else sw)
         USED_MVQ.add((fmt, kval, sw, R, TG))
         return base + "_q8" + (f"_r{R}" if R != 16 else "")
     if R == 16:
@@ -4905,7 +4929,7 @@ def mv_name(fmt, kval, sw, n, TG, iq=False):
     USED_MV_R.add((fmt, kval, sw, R, TG))
     return base + f"_r{R}"
 USED_GEMM = {}       # fmt -> set of GEMM modes
-USED_MVQ = set()     # (fmt, K, swiglu, R, TG) of the int8-activation matvecs (ACT_Q8); swiglu 2 = pair (PAIR_PROJ)
+USED_MVQ = set()     # (fmt, K, swiglu, R, TG) of the int8-activation matvecs (ACT_Q8); swiglu 2 = pair (PAIR_PROJ), 3 = silu store (SWMIX_EPI)
 
 
 def head_wiring(program):
@@ -5028,6 +5052,26 @@ def lin(fmt, x, s, w, wsize, y, k, n, kval, mode="store", width=None):
                 + f"\n  kernel.launch @g_silu_mul[%t](%t, {n}, {y}, %fu) : [index](index, index, buffer, buffer)")
     USED_GEMM.setdefault(fmt, set()).add(mode)
     return linear(fmt, x, s, w, wsize, y, k, n, kval, mode, width=width)
+
+
+def lin_up_silu(fmt, w, wsize, n, kval, width):
+    """SWMIX_EPI: the up projection of a mixed-format FFN after the gate's lin() into %f. GEMM path: up into %fu, then
+    g_silu_mul (as without the switch); matvec path: the int8 up matvec whose store is %f = silu(%f) * up (sw 3)."""
+    USED_GEMM.setdefault(fmt, set()).add("store")
+    for tg in (1, 4, 8, 16):   # the plain up kernels stay in the library: the kernel tests' switch-off chain (@swmix_*) launches them
+        mv_name(fmt, kval, 0, n, tg, True)
+    gemm = linear(fmt, "%h", "%s_h", w, wsize, "%fu", "%nH", n, kval, gemm_only=True, width=width)
+    mv_args = f"({n}, %t, %zero_i32, %h16q, {w}, %f) : [index, index](index, index, i32, buffer, view<{wsize}xi8>, buffer)"
+    return f"""scf.if %gemm {{
+      {gemm}
+      kernel.launch @g_silu_mul[%t](%t, {n}, %f, %fu) : [index](index, index, buffer, buffer)
+    }} else {{
+      scf.if %single {{
+        kernel.launch @{mv_name(fmt, kval, 3, n, 1, True)}[{n}, %t]{mv_args}
+      }} else {{
+        {mv_wide_tokens(fmt, kval, 3, n, mv_args)}
+      }}
+    }}"""
 
 
 # PAIR_PROJ: two projections of the same input with the same format and shape (attention q + gate, k + v) take one
@@ -6088,9 +6132,13 @@ command.def public @llm_advance() launch(%weights: buffer, %residual: buffer, %m
           if fg == fu:
               T.append("  " + lin(fg, "%h", "%s_h", (f"%w_gate_{i}", f"%w_up_{i}"), sz("ffn_gate"), "%f", "%nH", nff(i), H, mode="swiglu") + "\n")
           else:   # gate and up in different formats (unsloth UD mixes): two projections, then silu(gate) * up
-              two = ("  " + lin(fg, "%h", "%s_h", f"%w_gate_{i}", sz("ffn_gate"), "%f", "%nH", nff(i), H) + "\n"
-                     + "  " + lin(fu, "%h", "%s_h", f"%w_up_{i}", sz("ffn_up"), "%fu", "%nH", nff(i), H) + "\n"
-                     + f"  kernel.launch @g_silu_mul[%t](%t, {nff(i)}, %f, %fu) : [index](index, index, buffer, buffer)\n")
+              if SWMIX_EPI and ACT_Q8 and fu in IQ_FMTS and fu not in SPLIT and H // 32 <= 1024:
+                  two = ("  " + lin(fg, "%h", "%s_h", f"%w_gate_{i}", sz("ffn_gate"), "%f", "%nH", nff(i), H) + "\n"
+                         + "  " + lin_up_silu(fu, f"%w_up_{i}", sz("ffn_up"), nff(i), H, FFL[i]) + "\n")
+              else:
+                  two = ("  " + lin(fg, "%h", "%s_h", f"%w_gate_{i}", sz("ffn_gate"), "%f", "%nH", nff(i), H) + "\n"
+                         + "  " + lin(fu, "%h", "%s_h", f"%w_up_{i}", sz("ffn_up"), "%fu", "%nH", nff(i), H) + "\n"
+                         + f"  kernel.launch @g_silu_mul[%t](%t, {nff(i)}, %f, %fu) : [index](index, index, buffer, buffer)\n")
               T.append(pf16_mixed_swiglu(fg, fu, f"%w_gate_{i}", f"%w_up_{i}", sz("ffn_gate"), sz("ffn_up"), nff(i), FFL[i], H, two))
           T.append(f"  scf.if %gemm {{\n    kernel.launch @g_row_scale_f16[%t](%t, {nff(i)}, %f, %s_f, %f16) : [index](index, index, buffer, buffer, buffer)\n  }}\n")
           T.append("  " + lin(fmt_of(nm("ffn_down")), "%f", "%s_f", f"%w_down_{i}", sz("ffn_down"), "%y", nff(i), "%nH", FFL[i]) + "\n")
@@ -6278,7 +6326,7 @@ if __name__ == "__main__":
         from gen_mxfp4s import mxfp4s_icodes as _mx_icodes
         COMMON += _mx_icodes()
     if USED_MVQ or USED_MOEQ or PH_ONLY:   # ACT_Q8: int8-activation matvecs, their weight-code helpers and g_quant_q8
-        COMMON += ICODES + "".join(mv(fmt, K, R=R, TG=TG, swiglu=sw == 1, pair=sw == 2, suffix=f"_r{R}" if R != 16 else "", iq=True)
+        COMMON += ICODES + "".join(mv(fmt, K, R=R, TG=TG, swiglu=sw == 1, pair=sw == 2, silu=sw == 3, suffix=f"_r{R}" if R != 16 else "", iq=True)
                                    for fmt, K, sw, R, TG in sorted(USED_MVQ))
         program = quant_wiring_mtp_only(program) if MTP_ONLY_Q8 else quant_wiring(program)
         if head_fmt in IQ_FMTS:
@@ -6473,6 +6521,8 @@ if __name__ == "__main__":
     import qg_split   # QG_SPLIT=1 (HRX-like static-1127/upsw): q / gate stored from the q GEMM's f16 m256 epilogue; unset: unchanged
     text = qg_split.apply(text, D)
     text = pf16_pad.apply(text)   # PF16_PAD (HRX-like E167); unset: unchanged
+    if os.environ.get("FLASH2_KV8_KVSEL", "1") != "1" and not (KV8 and os.environ.get("FLASH2_PF11", "0") == "1"):
+        sys.exit("FLASH2_KV8_KVSEL is set but kv8_late does not run (it needs KV8=1 and FLASH2_PF11=1)")
     if KV8:
         text = kv8_readers(text)
         if os.environ.get("FLASH2_PF11", "0") == "1":   # the prefill flash loop carries K(kt+1): keep its KV8 loads in flight

@@ -26,7 +26,10 @@ for p in (a, b):
     if not rs:
         print(f"{p:14s} no turns"); continue
     out_t = sum(x["out"] for x in rs); gen = sum(x["gen_s"] for x in rs)
-    acc = sum((x.get("draft_acc") or 0) * (x.get("draft_proposed") or 0) for x in rs)   # draft_acc is a rate (replay.py)
+    # accepted drafts: the row's own count (replay.py draft_accepted), else rate x proposed (rows before 11-29). Loom 0.3.0 publishes no
+    # proposals for our ABI 1 package (hrx-system v0.3.0 statistics.c:60): rate x proposed read 0 there, tokens/step 1.00
+    acc = sum(x["draft_accepted"] if x.get("draft_accepted") is not None else (x.get("draft_acc") or 0) * (x.get("draft_proposed") or 0)
+              for x in rs)
     new = sum(x["new"] for x in rs); ttft = sum(x["ttft"] for x in rs)
     eq = [R[p][t] for t in same]
     eqd = sum(x["out"] for x in eq) / max(sum(x["gen_s"] for x in eq), 1e-9)

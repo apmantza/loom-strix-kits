@@ -63,6 +63,7 @@ def fake(t):
     put(t, "w/pkg-a/model.json", '{"a": 1}\n')
     put(t, "w/pkg-a.cmd", "env KV8=1\n  kit/build.py pkg-a\n")   # a wrapped line must stay one block line
     put(t, "w2/pkg-a/model.json", '{"a": 2}\n')
+    put(t, "w/pkg-a/llm_config.json", '{"sdk": {"hrx_loom": "0.3.0", "source": "pypi"}}\n')
     put(t, "w/pkg-a/program/llm.loom", "kernel A\n")   # E481: two packages with one model.json differ in their program
     put(t, "w2/pkg-a/program/llm.loom", "kernel B\n")   # another package with the same basename, in another directory
     dev = os.path.join(t, "gfx.json")
@@ -108,6 +109,9 @@ with tempfile.TemporaryDirectory() as t:
     case("pkg: same basename in two directories stays two keys, a missing .cmd reads unknown",
          b.get("pkg.pkg-a#2.model_json_sha256") == hashlib.sha256(b'{"a": 2}\n').hexdigest()
          and b.get("pkg.pkg-a#2.cmd") == "unknown")
+    # HRX-like Loom 0.3.0 port (11-29): one ABBA serves a 0.2.0 and a 0.3.0 package; 'loom' names $VENV's SDK only, so the block
+    # must say which SDK each package ran on (a pin-less package means 0.1.0, loom-setup sdk_pin.py; an unreadable one, unknown)
+    case("pkg: the SDK each package pins (served by), not $VENV's", b.get("pkg.pkg-a.sdk") == "0.3.0" and b.get("pkg.pkg-a#2.sdk") == "unknown")
     case("pkg: program_sha256 tells packages with the same model.json apart (E481)",
          b.get("pkg.pkg-a.program_sha256", "unknown") != "unknown"
          and b.get("pkg.pkg-a#2.program_sha256", "unknown") != "unknown"

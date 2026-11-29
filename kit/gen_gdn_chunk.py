@@ -27,12 +27,21 @@ NT = CN // 16
 SPAN_MIN = 64   # spans of at least this many tokens (the GEMM epoch shape) run the chunked kernel; shorter ones the sequential twin
 
 
-def chunk_kernel(G, NG, LB, guard_open="", guard_close="", target=True, dep=2, arch="gfx12"):
+def chunk_kernel(G, NG, LB, guard_open="", guard_close="", target=True, dep=2, arch="gfx12", cn=None, kbo=False):
     """arch="gfx11" (HRX-like E160): the same algorithm on RDNA3's WMMA layouts. Operands are vector<16xf16> (a lane holds all 16 k);
     a 16x16 f32 result holds, in lane l, column l % 16 and rows 2i + l / 16, so (1) a result reused as the next rhs (the state S,
     R, d) is rebuilt as flash2's gfx11 P^T is: 8 xor-16 shuffles with the partner lane of the column, even/odd rows by lane half,
     interleave; (2) the per-row elementwise code (decay, beta, exp(gc), v, the output and the state's memory rows) takes rows
-    base + 2i + half instead of base + i + 8 half. LDS staging and fragment loads/stores are layout-independent."""
+    base + 2i + half instead of base + i + 8 half. LDS staging and fragment loads/stores are layout-independent.
+    cn: the chunk length (default CN = 32; 16 on gfx11 only: half the staging LDS, a 16-row serial solve, twice the chunks; the
+    staging then gives each row 16 threads of 8 columns). kbo: the K S / Q S products kb-outer, each state fragment's rhs copy
+    consumed right after it is made (one copy live instead of eight; the same MMA chain per output, so the same sums).
+    Both ported from loom-skills d630a7c gen_gdn_chunk.py (MIT; HRX-like E644)."""
+    CN = cn or globals()["CN"]
+    NT = CN // 16
+    assert CN in (16, 32) and (CN == 32 or arch == "gfx11"), (CN, arch)
+    SPT = 256 // CN   # staging threads per row
+    W = G["DK"] // SPT   # columns per staging thread
     from gen_gdn import kh_line, _V_GROUPED
     chk_def = "" if _V_GROUPED[0] else f"%chk = index.constant {G['HK']} : index\n  "   # kh_line's tiled form reads %chk; the grouped form needs none
     HK, HV, DK, DV, C, VD = G["HK"], G["HV"], G["DK"], G["DV"], G["C"], G["VD"]
@@ -97,9 +106,9 @@ def chunk_kernel(G, NG, LB, guard_open="", guard_close="", target=True, dep=2, a
     P(f"    %m_last = index.assume %m_last_a [range(%m_last_a, 0, {CN - 1})] : index")
     P(f"    %vbase_tok = index.add %first, %c0tok : index")
     # ---- P0: stage the chunk (thread -> row thread / 8, 16 columns of K, Q and V)
-    P(f"    %srow = index.div %thread, {ci(8)} : index")
-    P(f"    %spart = index.rem %thread, {ci(8)} : index")
-    P(f"    %scol = index.mul %spart, {ci(16)} : index")
+    P(f"    %srow = index.div %thread, {ci(SPT)} : index")
+    P(f"    %spart = index.rem %thread, {ci(SPT)} : index")
+    P(f"    %scol = index.mul %spart, {ci(W)} : index")
     P(f"    %slive = index.cmp ult, %srow, %m : index")
     P(f"    %stoff = index.add %c0tok, %srow : index")
     P(f"    %stokc = scf.select %slive, %stoff, %c0tok : index")
@@ -110,21 +119,21 @@ def chunk_kernel(G, NG, LB, guard_open="", guard_close="", target=True, dep=2, a
     P(f"    %qinv1 = scalar.mulf %qinv0, %qscale_c : f32")
     P(f"    %kinv = scf.select %slive, %kinv0, %zero_f : f32")
     P(f"    %qinv = scf.select %slive, %qinv1, %zero_f : f32")
-    P(f"    %kinv_v = vector.splat %kinv : vector<16xf32>")
-    P(f"    %qinv_v = vector.splat %qinv : vector<16xf32>")
+    P(f"    %kinv_v = vector.splat %kinv : vector<{W}xf32>")
+    P(f"    %qinv_v = vector.splat %qinv : vector<{W}xf32>")
     P(f"    %kcol = index.add %kcol_base, %scol : index")
     P(f"    %qcol = index.add %qcol_base, %scol : index")
     P(f"    %vcol16 = index.add %vcol_head, %scol : index")
-    P(f"    %kr = vector.load %x_view[%stabs, %kcol] : view<[%tokens]x{C}xf32> -> vector<16xf32>")
-    P(f"    %qr = vector.load %x_view[%stabs, %qcol] : view<[%tokens]x{C}xf32> -> vector<16xf32>")
-    P(f"    %vr = vector.load %x_view[%stabs, %vcol16] : view<[%tokens]x{C}xf32> -> vector<16xf32>")
-    P(f"    %kn = vector.mulf %kr, %kinv_v : vector<16xf32>")
-    P(f"    %qn = vector.mulf %qr, %qinv_v : vector<16xf32>")
-    P(f"    %kh16 = vector.fptrunc %kn : vector<16xf32> to vector<16xf16>")
-    P(f"    %qh16 = vector.fptrunc %qn : vector<16xf32> to vector<16xf16>")
-    P(f"    vector.store %kh16, %kh_view[%srow, %scol] : vector<16xf16>, view<{CN}x{KHS}xf16>")
-    P(f"    vector.store %qh16, %q_view[%srow, %scol] : vector<16xf16>, view<{CN}x{QAS}xf16>")
-    P(f"    vector.store %vr, %v_view[%srow, %scol] : vector<16xf32>, view<{CN}x{VS}xf32>")
+    P(f"    %kr = vector.load %x_view[%stabs, %kcol] : view<[%tokens]x{C}xf32> -> vector<{W}xf32>")
+    P(f"    %qr = vector.load %x_view[%stabs, %qcol] : view<[%tokens]x{C}xf32> -> vector<{W}xf32>")
+    P(f"    %vr = vector.load %x_view[%stabs, %vcol16] : view<[%tokens]x{C}xf32> -> vector<{W}xf32>")
+    P(f"    %kn = vector.mulf %kr, %kinv_v : vector<{W}xf32>")
+    P(f"    %qn = vector.mulf %qr, %qinv_v : vector<{W}xf32>")
+    P(f"    %kh16 = vector.fptrunc %kn : vector<{W}xf32> to vector<{W}xf16>")
+    P(f"    %qh16 = vector.fptrunc %qn : vector<{W}xf32> to vector<{W}xf16>")
+    P(f"    vector.store %kh16, %kh_view[%srow, %scol] : vector<{W}xf16>, view<{CN}x{KHS}xf16>")
+    P(f"    vector.store %qh16, %q_view[%srow, %scol] : vector<{W}xf16>, view<{CN}x{QAS}xf16>")
+    P(f"    vector.store %vr, %v_view[%srow, %scol] : vector<{W}xf32>, view<{CN}x{VS}xf32>")
     # per-token scalars: threads with part 0 (rows 0..CN-1 live in threads 0, 8, 16, ...)
     P(f"    %is_p0 = index.cmp eq, %spart, %k0 : index")
     P(f"    scf.if %is_p0 {{")
@@ -157,15 +166,24 @@ def chunk_kernel(G, NG, LB, guard_open="", guard_close="", target=True, dep=2, a
     P(f"    }}")
     bar()
     # ---- P2: S as rhs fragments; K S and Q S; this wave's tile of K K^T (waves 0-3) or Q K^T (waves 4-7)
-    for kb in range(8):
-        as_rhs(f"%s{kb}", f"sf{kb}")
-    for nmx, vw, sz in (("zk", "%kh_view", KHS), ("zq", "%q_view", QAS)):
-        for mt in range(NT):
-            prev = "%init"
-            for kb in range(8):
-                P(f"    %{nmx}l{mt}_{kb} = vector.fragment.load<lhs> {vw}[{ci(16 * mt)}, {ci(16 * kb)}] {SH} : view<{CN}x{sz}xf16> -> {OPV}")
-                P(f"    %{nmx}{mt}_{kb} = vector.mma %{nmx}l{mt}_{kb}, %sf{kb}, {prev} : {OPV}, {OPV}, {vec8}")
-                prev = f"%{nmx}{mt}_{kb}"
+    if kbo:   # each state fragment's rhs copy feeds its K S / Q S steps right away (loom-skills d630a7c "kbo")
+        for kb in range(8):
+            as_rhs(f"%s{kb}", f"sf{kb}")
+            for nmx, vw, sz in (("zk", "%kh_view", KHS), ("zq", "%q_view", QAS)):
+                for mt in range(NT):
+                    prev = "%init" if kb == 0 else f"%{nmx}{mt}_{kb - 1}"
+                    P(f"    %{nmx}l{mt}_{kb} = vector.fragment.load<lhs> {vw}[{ci(16 * mt)}, {ci(16 * kb)}] {SH} : view<{CN}x{sz}xf16> -> {OPV}")
+                    P(f"    %{nmx}{mt}_{kb} = vector.mma %{nmx}l{mt}_{kb}, %sf{kb}, {prev} : {OPV}, {OPV}, {vec8}")
+    else:
+        for kb in range(8):
+            as_rhs(f"%s{kb}", f"sf{kb}")
+        for nmx, vw, sz in (("zk", "%kh_view", KHS), ("zq", "%q_view", QAS)):
+            for mt in range(NT):
+                prev = "%init"
+                for kb in range(8):
+                    P(f"    %{nmx}l{mt}_{kb} = vector.fragment.load<lhs> {vw}[{ci(16 * mt)}, {ci(16 * kb)}] {SH} : view<{CN}x{sz}xf16> -> {OPV}")
+                    P(f"    %{nmx}{mt}_{kb} = vector.mma %{nmx}l{mt}_{kb}, %sf{kb}, {prev} : {OPV}, {OPV}, {vec8}")
+                    prev = f"%{nmx}{mt}_{kb}"
     P(f"    %tq = index.rem %wave, {ci(NT * NT)} : index")
     P(f"    %tmt = index.div %tq, {ci(NT)} : index")
     P(f"    %tnt = index.rem %tq, {ci(NT)} : index")

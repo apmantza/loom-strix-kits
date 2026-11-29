@@ -17,7 +17,7 @@ lsk_load() {   # KIT
   fi
   WORK=${WORK:-$KD}; PORT=${PORT:-8160}; PYTHON=${PYTHON:-python3}
   KIT_SRC=${KIT_SRC:-$LSK/kit}; STATE=${STATE:-$WORK/state}
-  LOOM_SERVE=${LOOM_SERVE:-${VENV:+$VENV/bin/}loom-serve}
+  # LOOM_SERVE (caller or machine env): one loom-serve for every package; unset, each package is served by its own SDK (lsk_loom_serve)
   mkdir -p "$STATE"; cd "$WORK" || die "no WORK dir $WORK"
 }
 
@@ -80,11 +80,20 @@ lsk_restore() {   # hand the port back: stop ours, then LSK_RESTORE_HOOK (e.g. r
   lsk_up "$w" || { echo "LIVE NOT RESTORED: nothing answers on $PORT $w s after the restore hook (its output: $(grep -v '^ *$' "$log" | tail -1 | cut -c1-300))" >&2; return 1; }
 }
 
+lsk_loom_serve() {   # PKG (absolute): the loom-serve that serves it: the venv of its SDK pin (common/pkg_sdk.py: VENV, then VENV_NEXT),
+  # or the caller's explicit LOOM_SERVE. Fails closed: a package whose pinned hrx-loom no candidate venv has is not served (HRX-like
+  # Loom 0.3.0 port: a 0.3.0 package beside a 0.2.0 one in one ABBA; serving both from VENV compared 0.2.0 with itself).
+  [ -n "${LOOM_SERVE:-}" ] && { echo "$LOOM_SERVE"; return 0; }
+  local v; v=$(VENV=${VENV:-} VENV_NEXT=${VENV_NEXT:-} python3 -I "$LSK/common/pkg_sdk.py" "$1") || return 1
+  echo "$v/bin/loom-serve"
+}
+
 lsk_serve_bg() {   # NAME PKG [extra loom-serve args]: serve PKG in the background with the kit's flags; pid in $STATE/NAME.pid
-  local name=$1 p; p=$(lsk_pkg "$2"); shift 2
+  local name=$1 p srv; p=$(lsk_pkg "$2"); shift 2
+  srv=$(lsk_loom_serve "$p") || die "no Loom SDK for $p (its llm_config.json sdk pin; common/pkg_sdk.py)"
   [ "$(ulimit -l)" = unlimited ] || ulimit -l unlimited 2>/dev/null || die "memlock is $(ulimit -l) KiB; loom-serve needs unlimited"
   local -a sa; read -ra sa <<< "$KIT_SERVE_ARGS"   # word split without globbing (the device URL has a '?')
-  (cd "$WORK" && exec "$LOOM_SERVE" --listen=127.0.0.1:$PORT --model="$p/model.json" "${sa[@]}" "$@" > "$STATE/$name.log" 2>&1) &
+  (cd "$WORK" && exec "$srv" --listen=127.0.0.1:$PORT --model="$p/model.json" "${sa[@]}" "$@" > "$STATE/$name.log" 2>&1) &
   echo $! > "$STATE/$name.pid"
   lsk_up || die "$p did not come up ($STATE/$name.log)"
   [ "$(lsk_served)" = "$p/model.json" ] || die ":$PORT serves '$(lsk_served)', not $p/model.json"
