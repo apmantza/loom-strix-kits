@@ -8,6 +8,7 @@ where the expf<afn> / logf<afn> the draws use are the hardware's. Recurrence eac
   target would not draw). Negative control: the target keyed one position later must FAIL.
 - couple_chain_greedy: temperature <= 0 keeps the argmax chain (live's greedy drafts); T = -0.5 blocks draw a non-argmax pick
   without the greedy guard (CPU mutant M4).
+- prepare_keeps_temperature (a coupled chain): g_dfl_prepare keeps the request's temperature in the block record (live zeroes it).
 - head_spec_form (every package): the verifier's record form (length j + 1 at the span start) draws what plain decode's form (length
   1 at position + j) draws: the identity plain == speculative decoding rests on (E189). Negative control: one position off must FAIL.
 - reject_rows (DRAFT_REJECT): g_head_select_rs leaves rows that verify no draft (a width-1 speculative span, a known span, a greedy
@@ -39,7 +40,10 @@ def _head(c, tag, recs, logits, CH, kern="g_head_select", extra_args=(), extra_t
     n = len(recs)
     m = c.inp(f"meta{tag}", _meta(recs))
     lg = c.inp(f"logits{tag}", logits)
-    c.lines.append(f"  %part{tag} = check.generate.fill value(0) : tensor<{n * CH * 2}xi32>")
+    lg3 = np.asarray(logits, f32).reshape(n, CH, 128)   # the greedy rows read the head matvec's (max bits, argmax) per chunk
+    am = lg3.argmax(2)
+    part = np.stack([np.take_along_axis(lg3, am[..., None], 2)[..., 0].view(np.int32), am + np.arange(CH) * 128], 2).astype(np.int32)
+    c.inp(f"part{tag}", part.reshape(-1))
     c.lines.append(f"  %out{tag} = check.generate.fill value({SENT}) : tensor<{n}xi32>")
     c.lines.append(f"  %n{tag} = check.literal value({n}) : index")
     args = [f"%n{tag}"] + list(extra_args[:4]) + [m[0], f"%part{tag}", lg[0], f"%out{tag}"] + list(extra_args[4:])
@@ -157,6 +161,41 @@ def couple_cases(lib, save, rng, cfg):
     return out
 
 
+def prepare_cases(lib, save, rng, cfg):
+    """prepare_keeps_temperature: under a coupled chain g_dfl_prepare copies a proposing span's record into its block record with the
+    temperature (word 2) kept (live zeroes it: the chain then draws greedily). Draft buffer checked whole: header, block records,
+    delta table. Negative control: live's zeroed temperature as the expectation must FAIL."""
+    if "%dq_sampled" not in (_def(lib, "g_dfl_chain") or "") or not _def(lib, "g_dfl_prepare"):
+        return []
+    depth, blocks, count = 7, 2, 3
+    bs = depth + 1
+    recs = [_rec(1, 500, 0.7, 0, 0, 0.9, 1, 12, 31), _rec(2, 900, 0.7, 1, 1, 0.95, 1 | 2, 20, 4242), _rec(1, 77, 1.0, 2, 3, 1.0, 1, 0, 5)]
+    deltas = [5, -3, 9]
+    meta = np.array([count, -5, 0, 0] + [w for r in recs for w in r] + deltas, np.int32)
+    ids = np.array([101, 102, 103, 104], np.int32)
+    exp = np.zeros(4 + 9 * blocks + blocks, np.int32)
+    exp[:4] = [1, -5, 0, 0]
+    r = list(recs[1]); r[0], r[4], r[6] = bs, 0, 1
+    exp[4:13] = r
+    exp[4 + 9 * blocks] = deltas[1]
+    c = _Case("prepare_keeps_temperature", save)
+    m, i = c.inp("meta", meta), c.inp("ids", ids)
+    e = c.inp("expect", exp)
+    nd = len(exp)
+    c.lines.append(f"  %draft = check.generate.fill value(0) : tensor<{nd}xi32>")
+    c.lines.append(f"  %dids = check.generate.fill value(0) : tensor<{blocks * bs}xi32>")
+    c.lines.append(f"  %slots = check.generate.fill value(0) : tensor<{blocks}xi32>")
+    c.lines.append(f"  %rows = check.generate.fill value(0) : tensor<{4 + 9 * blocks * depth}xi32>")
+    lits = [c.lit("sp", count)[0], c.lit("bl", blocks)[0], c.lit("tk", len(ids))[0], c.lit("dp", depth)[0]]
+    c.lines.append(f"  kernel.launch @g_dfl_prepare({', '.join(lits)}, {m[0]}, {i[0]}, %draft, %dids, %slots, %rows) : (index, index, index, index, "
+                   f"{m[1]}, {i[1]}, tensor<{nd}xi32>, tensor<{blocks * bs}xi32>, tensor<{blocks}xi32>, tensor<{4 + 9 * blocks * depth}xi32>)")
+    c.checks.append(f"  check.expect.equal actual(%draft) expected({e[0]}) : tensor<{nd}xi32>")
+    t = c.text()
+    bad = exp.copy(); bad[4 + 2] = 0
+    save("prepare_keeps_temperature_expectn", bad)
+    return [t, _negtwin(t, 'path("prepare_keeps_temperature_expect.npy")', 'path("prepare_keeps_temperature_expectn.npy")')]
+
+
 def head_form_cases(lib, save, rng, cfg):
     if not _def(lib, "g_head_select"):
         return []
@@ -244,4 +283,4 @@ def cases(lib, save, rng, ks="", cfg=None):
     ktest_spec.KS = ks
     if not lib or not cfg:
         return []
-    return couple_cases(lib, save, rng, cfg) + head_form_cases(lib, save, rng, cfg) + reject_cases(lib, save, rng, cfg)
+    return couple_cases(lib, save, rng, cfg) + prepare_cases(lib, save, rng, cfg) + head_form_cases(lib, save, rng, cfg) + reject_cases(lib, save, rng, cfg)

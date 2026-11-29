@@ -484,11 +484,11 @@ def main():
         import sampling
         good = sampling.reject_lines()
         M.append(("reject: residual drawn from p, not max(0, p - q)", lambda: case_reject(
-            mut(RS, good, sampling.reject_lines("p")), H["reject"], label="M8 reject_distribution")))
+            mut(RS, good, sampling.reject_lines("p")), H["reject"], n=600, label="M8 reject_distribution")))   # n 600: a broken sampler is far off
         M.append(("reject: accept test inverted (v q > p)", lambda: case_reject(
-            mut(RS, "%rs_accept = scalar.cmpf olt, %rs_vq, %rs_pd : f32", "%rs_accept = scalar.cmpf ogt, %rs_vq, %rs_pd : f32"), H["reject"], label="M9 reject_distribution")))
+            mut(RS, "%rs_accept = scalar.cmpf olt, %rs_vq, %rs_pd : f32", "%rs_accept = scalar.cmpf ogt, %rs_vq, %rs_pd : f32"), H["reject"], n=600, label="M9 reject_distribution")))
         M.append(("reject: the bonus row treated as drafted", lambda: case_reject(
-            mut(RS, "%rs_drafted = index.cmp ult, %rs_jj1, %rs_len_i : index", "%rs_drafted = index.cmp ule, %rs_jj1, %rs_len_i : index"), H["reject"], label="M10 reject_distribution")))
+            mut(RS, "%rs_drafted = index.cmp ult, %rs_jj1, %rs_len_i : index", "%rs_drafted = index.cmp ule, %rs_jj1, %rs_len_i : index"), H["reject"], n=600, label="M10 reject_distribution")))
         M.append(("stash: uncut weights (w / total, not kept)", lambda: case_reject_stash(
             mut(cr, "%st_qk = scf.select %st_kept, %st_q, %zero_f : f32", "%st_qk = scf.select %st_in_k, %st_q, %zero_f : f32"), label="M11 reject_stash")))
         M.append(("stash: stored at the anchor position P", lambda: case_reject_stash(
