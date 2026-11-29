@@ -23,6 +23,10 @@ kernel/dflash_*.loom, motif/tensor/grouped_convolution.loom (Apache-2.0).
 import math
 import os
 import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import sampling  # noqa: E402  kit/sampling.py: the token draw, shared with the target's g_head_select (HRX-like draft-1129)
 
 
 def config(path):
@@ -550,6 +554,7 @@ def kernels(g):
     DSP = 2 * F["layers"]
     if KV8:
         assert 2 * F["layers"] * KVH * SPW * 4 <= POSB, "KV8 drafter: the scale record does not fit one slot"
+    assert not sampling.REJECT or POSB >= 128, "DRAFT_REJECT: q (16 ids + 16 f32) must fit one drafter K slot (g_dfl_chain stash)"
     W = F["window"] or 0
     MR = g["MROPE"]
     T = [embed_kernel(g)] if own_embed(g) else []
@@ -1162,8 +1167,7 @@ kernel.def export("g_dfl_prepare") @g_dfl_prepare() {{
       %base = index.mul %kb, %bs : index
       %base32 = index.cast %base : index to i32
       view.store %bs_i32, %out[%kb, 0] : i32, view<[%blocks]x9xi32>
-      view.store %c0_i32, %out[%kb, 2] : i32, view<[%blocks]x9xi32>
-      view.store %base32, %out[%kb, 4] : i32, view<[%blocks]x9xi32>
+{"" if sampling.CHAIN else "      view.store %c0_i32, %out[%kb, 2] : i32, view<[%blocks]x9xi32>" + chr(10)}      view.store %base32, %out[%kb, 4] : i32, view<[%blocks]x9xi32>
       view.store %c1_i32, %out[%kb, 6] : i32, view<[%blocks]x9xi32>
       %cursor32 = view.load %records[%sb, 4] : view<[%spans]x9xi32> -> i32
       %cursor_b = scalar.assume %cursor32 [range(%cursor32, 0, 8191)] : i32
@@ -1316,6 +1320,131 @@ kernel.def export("g_dfl_publish") @g_dfl_publish() {{
     return text
 
 
+def chain_couple(K):
+    """g_dfl_chain's text pieces for a coupled or sampled draw (sampling.CHAIN; all empty and the pick %chosen on live).
+    At temperature > 0 each position's 16 candidates are sorted by (score desc, id asc) in LDS and drawn as the target draws
+    (sampling.draw over softmax(score / T) cut by the span's top-k (at most 16) and top-p) at the position the verifier draws
+    that token: the block's position P + j + 1, with the span's seed. quantile: the target's u(seed, position); gumbel: the
+    keyed noise per (seed, position, token). Greedy blocks keep the argmax chain (%chosen). DRAFT_REJECT also stores the cut
+    distribution q (16 ids, 16 probabilities) for the verifier at (row, P + j + 1) in the drafter's first K plane: a slot past the
+    committed frontier, which warm overwrites before any context read (g_dfl_warm writes committed positions only; the
+    context loops read positions below the block)."""
+    if not sampling.CHAIN:
+        return {"args_i": "", "args_b": "", "assume": "", "alloca": "", "pre": "", "step": "", "pick": "%chosen"}
+    assert K == 16
+    st = sampling.REJECT
+    out = {"args_i": ", %context_arg: index, %pool_arg: index" if st else "", "args_b": ", %origins: buffer, %arena: buffer" if st else "",
+           "assume": ("\n  %context = index.assume %context_arg [range(%context_arg, 16, 262144)] : index"
+                      "\n  %pool = index.assume %pool_arg [range(%pool_arg, 16, 2147483584)] : index" if st else ""),
+           "pick": "%pick"}
+    out["alloca"] = f"""  // {sampling.CHAIN} draw (DRAFT_COUPLE / DRAFT_REJECT): candidates staged (cs) and sorted (dsv / dsi) per position
+  %cs_bytes = index.constant {16 * K} : offset
+  %cs = buffer.alloca<workgroup> align(16) %cs_bytes : buffer
+  %cs_v = buffer.view %cs[%zero] : buffer -> view<{K}xf32>
+  %cs_io = index.constant {4 * K} : offset
+  %cs_i = buffer.view %cs[%cs_io] : buffer -> view<{K}xi32>
+  %dsv_o = index.constant {8 * K} : offset
+  %dsv = buffer.view %cs[%dsv_o] : buffer -> view<{K}xf32>
+  %dsi_o = index.constant {12 * K} : offset
+  %dsi = buffer.view %cs[%dsi_o] : buffer -> view<{K}xi32>
+"""
+    out["pre"] = f"""    %c1 = index.constant 1 : index
+    %ck16 = index.constant {K} : index
+    %c16o = index.constant 16 : offset
+    %false = scalar.constant false : i1
+    %recs = buffer.view %draft[%c16o] : buffer -> view<[%blocks]x9xi32>
+    %temperature_bits = view.load %recs[%block, 2] : view<[%blocks]x9xi32> -> i32
+    %temperature = scalar.bitcast %temperature_bits : i32 to f32
+    %greedy = scalar.cmpf ole, %temperature, %zero_f : f32
+    %top_p_bits = view.load %recs[%block, 5] : view<[%blocks]x9xi32> -> i32
+    %top_p_raw = scalar.bitcast %top_p_bits : i32 to f32
+    %top_k_raw = view.load %recs[%block, 7] : view<[%blocks]x9xi32> -> i32
+    %seed = view.load %recs[%block, 8] : view<[%blocks]x9xi32> -> i32
+    %bpos = view.load %recs[%block, 1] : view<[%blocks]x9xi32> -> i32
+    %ck16_i32 = scalar.constant {K} : i32
+    %k_set = scalar.cmpi sgt, %top_k_raw, %c0_i32 : i32
+    %k_small = scalar.minsi %top_k_raw, %ck16_i32 : i32
+    %k32 = scf.select %k_set, %k_small, %ck16_i32 : i32
+    %k_bound = scalar.assume %k32 [range(%k32, 1, {K})] : i32
+    %k = index.cast %k_bound : i32 to index
+    %part0 = index.cmp eq, %part, %c0 : index
+""" + ("""    %st_row32 = view.load %recs[%block, 3] : view<[%blocks]x9xi32> -> i32
+    %st_row_b = scalar.assume %st_row32 [range(%st_row32, 0, 2147483646)] : i32
+    %st_row = index.cast %st_row_b : i32 to index
+""" if st else "")
+    pos = """      %j32 = index.cast %j : index to i32
+      %one_i32 = scalar.constant 1 : i32
+      %jp = scalar.addi %j32, %one_i32 : i32
+      %position = scalar.addi %bpos, %jp : i32
+"""
+    step = f"""      // stage (score, id) of the {K} candidates, rank each by (score desc, id asc), draw from the sorted list
+      scf.if %part0 {{
+        view.store %score, %cs_v[%cb] : f32, view<{K}xf32>
+        view.store %id, %cs_i[%cb] : i32, view<{K}xi32>
+      }}
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      %rank = scf.for %o = [%c0 to %ck16 step %c1](%rk = %c0 : index) -> (index) {{
+        %ob = index.assume %o [range(%o, 0, {K - 1})] : index
+        %os = view.load %cs_v[%ob] : view<{K}xf32> -> f32
+        %oi = view.load %cs_i[%ob] : view<{K}xi32> -> i32
+        %ogt = scalar.cmpf ogt, %os, %score : f32
+        %oeq = scalar.cmpf oeq, %os, %score : f32
+        %olow = scalar.cmpi slt, %oi, %id : i32
+        %otie = scalar.andi %oeq, %olow : i1
+        %obefore = scalar.ori %ogt, %otie : i1
+        %oinc = scf.select %obefore, %c1, %c0 : index
+        %rk2 = index.add %rk, %oinc : index
+        scf.yield %rk2 : index
+      }}
+      %rank_b = index.assume %rank [range(%rank, 0, {K - 1})] : index
+      scf.if %part0 {{
+        view.store %score, %dsv[%rank_b] : f32, view<{K}xf32>
+        view.store %id, %dsi[%rank_b] : i32, view<{K}xi32>
+      }}
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+""" + sampling.draw(sampling.CHAIN, p="dq_", vals="%dsv", ids="%dsi", n=K, done0="%false", position=pos, indent=6) + """      %pick = scf.select %greedy, %chosen, %dq_sampled : i32
+"""
+    if st:
+        step += f"""      // DRAFT_REJECT: q (the cut distribution the draft was drawn from) for the verifier, at (row, P + j + 1)
+      %st_true = scalar.constant true : i1
+      %st_sampled = scalar.xori %greedy, %st_true : i1
+      %st_go = scalar.andi %leader, %st_sampled : i1
+      scf.if %st_go {{
+        %st_pos_b = scalar.assume %dq_position [range(%dq_position, 0, 262143)] : i32
+        %st_pos = index.cast %st_pos_b : i32 to index
+        %st_c15 = index.constant 15 : index
+        %st_padded = index.add %context, %st_c15 : index
+        %st_pages = index.div %st_padded, %ck16 : index
+        %st_off = func.call @g_dfl_kv_offset(%origins, %st_row, %st_pos, %st_pages, %c0, %pool) : (buffer, index, index, index, index, index) -> (offset)
+        %st_qi = buffer.view %arena[%st_off] : buffer -> view<32xi32>
+        %st_qf = buffer.view %arena[%st_off] : buffer -> view<32xf32>
+        %st_acc_e, %st_done_e = scf.for %st_r = [%c0 to %ck16 step %c1](%st_acc = %zero_f : f32, %st_done = %false : i1) -> (f32, i1) {{
+          %st_rr = index.assume %st_r [range(%st_r, 0, {K - 1})] : index
+          %st_rr16 = index.add %st_rr, %ck16 : index
+          %st_l = view.load %dsv[%st_rr] : view<{K}xf32> -> f32
+          %st_id = view.load %dsi[%st_rr] : view<{K}xi32> -> i32
+          %st_d = scalar.subf %st_l, %dq_m : f32
+          %st_ds = scalar.mulf %st_d, %dq_inv_t : f32
+          %st_w = scalar.expf<afn> %st_ds : f32
+          %st_in_k = index.cmp ult, %st_r, %k : index
+          %st_open = scalar.xori %st_done, %st_true : i1
+          %st_kept = scalar.andi %st_in_k, %st_open : i1
+          %st_q = scalar.divf %st_w, %dq_kept_total : f32
+          %st_qk = scf.select %st_kept, %st_q, %zero_f : f32
+          view.store %st_id, %st_qi[%st_rr] : i32, view<32xi32>
+          view.store %st_qk, %st_qf[%st_rr16] : f32, view<32xf32>
+          %st_added = scalar.addf %st_acc, %st_w : f32
+          %st_next = scf.select %st_done, %st_acc, %st_added : f32
+          %st_reached = scalar.cmpf oge, %st_next, %dq_mass : f32
+          %st_now_done = scalar.ori %st_done, %st_reached : i1
+          scf.yield %st_next, %st_now_done : f32, i1
+        }}
+      }}
+"""
+    out["step"] = step
+    return out
+
+
 def selector_kernels(g):
     """DFlash2 top-k candidates (from the head's chunk maxima + logits) and the low-rank transition chain."""
     F = g["dflash"]
@@ -1326,6 +1455,7 @@ def selector_kernels(g):
     if PR:
         CH, V = (PR[0] + 127) // 128, PR[0]
     assert K == 16 and R % 32 == 0 and R <= 256
+    CPL = chain_couple(K)
     RG = R // 32                       # 32-value groups per selector row
     scale = F["logit_scale"] or 1.0
     cap = F["softcap"]
@@ -1496,7 +1626,7 @@ kernel.def export("g_dfl_chain") @g_dfl_chain(%blocks: index) {{
   %c1 = index.constant 1 : index
   %c128 = index.constant 128 : index
   kernel.launch.config workgroups(%blocks, %c1, %c1) workgroup_size(%c128, %c1, %c1) : index
-}} launch(%blocks_arg: index, %depth_arg: index, %tokens_arg: index, %block_tokens: index, %draft: buffer, %draft_ids: buffer, %ids: buffer, %scores: buffer, %hidden: buffer, %pred: buffer, %succ: buffer, %out: buffer) {{
+}} launch(%blocks_arg: index, %depth_arg: index, %tokens_arg: index, %block_tokens: index{CPL["args_i"]}, %draft: buffer, %draft_ids: buffer, %ids: buffer, %scores: buffer, %hidden: buffer, %pred: buffer, %succ: buffer, %out: buffer{CPL["args_b"]}) {{{CPL["assume"]}
   %blocks = index.assume %blocks_arg [range(%blocks_arg, 1, 1024)] : index
   %depth = index.assume %depth_arg [range(%depth_arg, 1, 7)] : index
   %tokens = index.assume %tokens_arg [range(%tokens_arg, 1, 8192)] : index
@@ -1517,7 +1647,7 @@ kernel.def export("g_dfl_chain") @g_dfl_chain(%blocks: index) {{
   %count_b = scalar.assume %count32 [range(%count32, 0, 1024)] : i32
   %count = index.cast %count_b : i32 to index
   %live = index.cmp ult, %block, %count : index
-  scf.if %live {{
+{CPL["alloca"]}  scf.if %live {{
     %cand = index.div %thread, %c8 : index
     %cb = index.assume %cand [range(%cand, 0, 15)] : index
     %part = index.rem %thread, %c8 : index
@@ -1540,7 +1670,7 @@ kernel.def export("g_dfl_chain") @g_dfl_chain(%blocks: index) {{
     %blk = index.div %pg, %gpb : index
     %within = index.rem %pg, %gpb : index
     %blk_off = index.scale %blk, %block_bytes : index, offset -> offset
-    %last = scf.for %j = [%c0 to %depth step %c1i](%prev = %anchor : i32) -> (i32) {{
+{CPL["pre"]}    %last = scf.for %j = [%c0 to %depth step %c1i](%prev = %anchor : i32) -> (i32) {{
       %r0 = index.mul %block, %depth : index
       %r1 = index.add %r0, %j : index
       %rb = index.assume %r1 [range(%r1, 0, 8191), lt(%r1, %row_cap)] : index
@@ -1574,10 +1704,10 @@ kernel.def export("g_dfl_chain") @g_dfl_chain(%blocks: index) {{
       %elig = scf.select %wins, %id, %big : i32
       %chosen = kernel.workgroup.reduce<minsi> %elig : i32
       %leader = index.cmp eq, %thread, %c0 : index
-      scf.if %leader {{
-        view.store %chosen, %ov[%rb] : i32, view<[%row_cap]xi32>
+{CPL["step"]}      scf.if %leader {{
+        view.store {CPL["pick"]}, %ov[%rb] : i32, view<[%row_cap]xi32>
       }}
-      scf.yield %chosen : i32
+      scf.yield {CPL["pick"]} : i32
     }}
   }}
   kernel.return
@@ -1827,7 +1957,7 @@ command.def public @llm_dflash_propose() launch(%w_embed: buffer, {head_root}%w_
   %w_pred = {_w("%w_draft", "selector_predecessor.weight", g)}
   %w_succ = {_w("%w_draft", "selector_successor.weight", g)}
   kernel.launch @g_dfl_topk[%row_cap](%row_cap, %rows_meta, %partials, %logits, %cand_ids, %cand_scores) : [index](index, buffer, buffer, buffer, buffer, buffer)
-{scaled("h", "%nH")}{L("selector_hidden.weight", "h", "%w_sel", "sh", "%nH", "%nSR", H)}  kernel.launch @g_dfl_chain[%spans](%spans, %depth, %t, %bsz, %metadata, %tokens, %cand_ids, %cand_scores, %sh, %w_pred, %w_succ, %proposals) : [index](index, index, index, index, buffer, buffer, buffer, buffer, buffer, view<{dsize("selector_predecessor.weight")}xi8>, view<{dsize("selector_successor.weight")}xi8>, buffer)
+{scaled("h", "%nH")}{L("selector_hidden.weight", "h", "%w_sel", "sh", "%nH", "%nSR", H)}  kernel.launch @g_dfl_chain[%spans](%spans, %depth, %t, %bsz{", %context, %pool" if sampling.REJECT else ""}, %metadata, %tokens, %cand_ids, %cand_scores, %sh, %w_pred, %w_succ, %proposals{", %origins, %arena" if sampling.REJECT else ""}) : [index](index, index, index, index{", index, index" if sampling.REJECT else ""}, buffer, buffer, buffer, buffer, buffer, view<{dsize("selector_predecessor.weight")}xi8>, view<{dsize("selector_successor.weight")}xi8>, buffer{", buffer, buffer" if sampling.REJECT else ""})
 """)
     else:
         P.append("  kernel.launch @g_head_select[%row_cap](%row_cap, %rows_meta, %partials, %logits, %proposals) : [index](index, buffer, buffer, buffer, buffer)\n")

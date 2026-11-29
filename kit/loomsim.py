@@ -52,14 +52,30 @@ def _dims(spec, env):
     return dims, ty
 
 
+def _i32(a):
+    """wrap to signed 32 bits (i32 arithmetic on the int64 lane arrays)"""
+    a = np.asarray(a, np.int64) & 0xFFFFFFFF
+    return np.where(a >= 1 << 31, a - (1 << 32), a)
+
+
+def _funcs(text):
+    """{name: (argument names, body tree)} of the `func.def inline` functions in TEXT (a kernel calls them by name)."""
+    out = {}
+    for m in re.finditer(r"(?ms)^func\.def inline @(\w+)\((.*?)\) -> \(.*?\) \{\n(.*?)^\}", text):
+        args = [a.split(":")[0].strip()[1:] for a in m.group(2).split(",") if a.strip()]
+        out[m.group(1)] = (args, _blocks([ln.strip() for ln in m.group(3).splitlines() if ln.strip() and not ln.strip().startswith("//")]))
+    return out
+
+
 class Sim:
-    def __init__(self, text, buffers, scalars, wg_size):
+    def __init__(self, text, buffers, scalars, wg_size, funcs=""):
         launch = text[text.index("} launch(") + len("} launch("):]
         sig, body = launch.split(") {", 1)
         self.args = [a.split(":")[0].strip()[1:] for a in sig.split(",") if a.strip()]
         body = body[:body.rindex("kernel.return")]
-        self.tree = _blocks([ln.strip() for ln in body.splitlines() if ln.strip()])
+        self.tree = _blocks([ln.strip() for ln in body.splitlines() if ln.strip() and not ln.strip().startswith("//")])
         self.buffers, self.scalars, self.N = buffers, scalars, wg_size
+        self.funcs, self.alias = _funcs(funcs), {}
 
     def run(self, grid):
         for z in range(grid[2]):
@@ -97,8 +113,11 @@ class Sim:
         if m:
             c = env[m.group(2)].astype(bool)
             res = [r.strip()[1:] for r in m.group(1).split(",")] if m.group(1) else []
-            y1 = self.block_yield(body, env, mask & c)
-            y0 = self.block_yield(els, env, mask & ~c) if els is not None else None
+            # a branch no active lane takes is not run (its calls may need inputs the other lanes never provide)
+            y1 = self.block_yield(body, env, mask & c) if (mask & c).any() or els is None and res else None
+            y0 = self.block_yield(els, env, mask & ~c) if els is not None and ((mask & ~c).any() or y1 is None) else None
+            y1 = y0 if y1 is None else y1
+            y0 = y1 if y0 is None else y0
             for k, r in enumerate(res):
                 env[r] = np.where(c if y1[k].ndim == 1 else c[:, None], y1[k], y0[k])
             return
@@ -145,7 +164,8 @@ class Sim:
         m = re.match(r"%(\w+) = buffer\.view %(\w+)\[%(\w+)\] : buffer -> view<(.+)>$", ln)
         if m:
             dims, ty = _dims(m.group(4), env)
-            src = self.lds[m.group(2)] if m.group(2) in self.lds else self.buffers[m.group(2)]
+            b = self.alias.get(m.group(2), m.group(2))
+            src = self.lds[b] if b in self.lds else self.buffers[b]
             off = int(env[m.group(3)][0]) if m.group(3) in env else 0
             arr = src.view(TY[ty]).reshape(-1) if src.dtype != TY[ty] else src.reshape(-1)
             self.views[m.group(1)] = (arr, dims, off // np.dtype(TY[ty]).itemsize)
@@ -231,11 +251,12 @@ class Sim:
         if m:
             env[m.group(1)] = np.where(env[m.group(2)].astype(bool), env[m.group(3)], env[m.group(4)]).astype(f32)
             return
-        m = re.match(r"%(\w+) = kernel\.subgroup\.reduce<(addf|maxnumf)> %(\w+) : f32$", ln)
+        m = re.match(r"%(\w+) = kernel\.subgroup\.reduce<(addf|maxnumf)> %(\w+)(?: \{cluster_size = (\d+)\})? : f32$", ln)
         if m:
-            v = env[m.group(3)].astype(np.float64).reshape(-1, 32)
+            c = int(m.group(4) or 32)
+            v = env[m.group(3)].astype(np.float64).reshape(-1, c)
             r = v.sum(1) if m.group(2) == "addf" else v.max(1)
-            env[m.group(1)] = np.repeat(r, 32).astype(f32)
+            env[m.group(1)] = np.repeat(r, c).astype(f32)
             return
         m = re.match(r"%(\w+) = kernel\.workgroup\.reduce<(addf|maxnumf)> %(\w+) : f32$", ln)
         if m:
@@ -300,8 +321,106 @@ class Sim:
             a, b = env[m.group(2)].astype(np.float64), env[m.group(3)].astype(np.float64)
             env[m.group(1)] = ((a * b).sum(1) + env[m.group(4)]).astype(f32)
             return
+        # -- integer, comparison, select, cast and reduction ops (i32 wraps to 32 bits; i1 as bool; index / offset as int64)
+        m = re.match(r"%(\w+) = scalar\.constant (true|false) : i1$", ln)
+        if m:
+            env[m.group(1)] = np.full(N, m.group(2) == "true")
+            return
+        m = re.match(r"%(\w+) = scalar\.(muli|addi|subi|xori|andi|ori|shrui|shli|minsi|maxsi) %(\w+), %(\w+) : (i32|i1)$", ln)
+        if m:
+            a, b, op = env[m.group(3)], env[m.group(4)], m.group(2)
+            if m.group(5) == "i1":
+                a, b = a.astype(bool), b.astype(bool)
+                env[m.group(1)] = {"xori": a ^ b, "andi": a & b, "ori": a | b}[op]
+                return
+            a, b = np.asarray(a, np.int64), np.asarray(b, np.int64)
+            ua, ub = a & 0xFFFFFFFF, b & 0xFFFFFFFF
+            r = {"muli": ua * ub, "addi": a + b, "subi": a - b, "xori": ua ^ ub, "andi": ua & ub, "ori": ua | ub,
+                 "shrui": ua >> (ub & 31), "shli": ua << (ub & 31), "minsi": np.minimum(_i32(a), _i32(b)),
+                 "maxsi": np.maximum(_i32(a), _i32(b))}[op]
+            env[m.group(1)] = _i32(r)
+            return
+        m = re.match(r"%(\w+) = scalar\.cmpi (eq|ne|sgt|slt|sge|sle),? %(\w+), %(\w+) : i32$", ln)
+        if m:
+            a, b = _i32(env[m.group(3)]), _i32(env[m.group(4)])
+            env[m.group(1)] = {"eq": a == b, "ne": a != b, "sgt": a > b, "slt": a < b, "sge": a >= b, "sle": a <= b}[m.group(2)]
+            return
+        m = re.match(r"%(\w+) = scalar\.cmpf (ogt|olt|oeq|ole|oge|one),? %(\w+), %(\w+) : f32$", ln)
+        if m:
+            a, b = env[m.group(3)].astype(f32), env[m.group(4)].astype(f32)
+            with np.errstate(invalid="ignore"):
+                env[m.group(1)] = {"ogt": a > b, "olt": a < b, "oeq": a == b, "ole": a <= b, "oge": a >= b,
+                                   "one": (a != b) & ~np.isnan(a) & ~np.isnan(b)}[m.group(2)]
+            return
+        m = re.match(r"%(\w+) = scf\.select %(\w+), %(\w+), %(\w+) : (i32|i1|index)$", ln)
+        if m:
+            env[m.group(1)] = np.where(env[m.group(2)].astype(bool), env[m.group(3)], env[m.group(4)])
+            return
+        m = re.match(r"%(\w+) = scalar\.assume %(\w+) \[.*\] : (i32|i64)$", ln)
+        if m:
+            env[m.group(1)] = env[m.group(2)]
+            return
+        m = re.match(r"%(\w+) = index\.cast %(\w+) : (i32|i64|index) to (index|i32|offset)$", ln)
+        if m:
+            v = np.asarray(env[m.group(2)], np.int64)
+            env[m.group(1)] = _i32(v) if m.group(4) == "i32" else v
+            return
+        m = re.match(r"%(\w+) = scalar\.bitcast %(\w+) : (i32|f32) to (f32|i32)$", ln)
+        if m:
+            v = env[m.group(2)]
+            env[m.group(1)] = (_i32(v).astype(np.int32).view(np.float32).copy() if m.group(4) == "f32"
+                               else np.asarray(v, f32).view(np.int32).astype(np.int64))
+            return
+        m = re.match(r"%(\w+) = scalar\.uitofp %(\w+) : i32 to f32$", ln)
+        if m:
+            env[m.group(1)] = (np.asarray(env[m.group(2)], np.int64) & 0xFFFFFFFF).astype(f32)
+            return
+        m = re.match(r"%(\w+) = kernel\.workgroup\.reduce<(minsi|maxsi)> %(\w+) : i32$", ln)
+        if m:
+            v = _i32(env[m.group(3)])
+            env[m.group(1)] = np.full(N, v.min() if m.group(2) == "minsi" else v.max())
+            return
+        m = re.match(r"%(\w+) = index\.(add|sub) %(\w+), %(\w+) : offset$", ln)
+        if m:
+            a, b = env[m.group(3)], env[m.group(4)]
+            env[m.group(1)] = a + b if m.group(2) == "add" else a - b
+            return
+        m = re.match(r"%(\w+) = index\.madd %(\w+), %(\w+), %(\w+) : index$", ln)
+        if m:
+            env[m.group(1)] = env[m.group(2)] * env[m.group(3)] + env[m.group(4)]
+            return
+        m = re.match(r"%(\w+) = index\.cmp (uge|ugt),? %(\w+), %(\w+) : index$", ln)
+        if m:
+            a, b = env[m.group(3)], env[m.group(4)]
+            env[m.group(1)] = a >= b if m.group(2) == "uge" else a > b
+            return
+        m = re.match(r"((?:%\w+, )*%\w+) = func\.call @(\w+)\(([^)]*)\) : ", ln)
+        if m:
+            fargs, tree = self.funcs[m.group(2)]
+            fenv, saved = {}, dict(self.alias)
+            for fa, ca in zip(fargs, [a.strip()[1:] for a in m.group(3).split(",")]):
+                if ca in env:
+                    fenv[fa] = env[ca]
+                else:   # a buffer argument
+                    self.alias[fa] = self.alias.get(ca, ca)
+            rets = self.func_body(tree, fenv, mask)
+            self.alias = saved
+            for r, v in zip([r.strip()[1:] for r in m.group(1).split(",")], rets):
+                env[r] = v
+            return
         raise SystemExit(f"loomsim: unknown line {ln!r}")
 
+    def func_body(self, items, env, mask):
+        for it in items:
+            if isinstance(it, str) and it.startswith("func.return"):
+                return [env[t.strip().split(":")[0].strip()[1:]] for t in it[len("func.return"):].split(":")[0].split(",")]
+            if isinstance(it, tuple):
+                self.compound(it, env, mask)
+            else:
+                self.stmt(it, env, mask)
+        raise SystemExit("loomsim: a function without func.return")
 
-def run(text, buffers, scalars, grid, wg_size):
-    Sim(text, buffers, scalars, wg_size).run(grid)
+
+def run(text, buffers, scalars, grid, wg_size, funcs=""):
+    """FUNCS: module text holding the `func.def inline` functions the kernel calls (e.g. a package's whole llm.loom)."""
+    Sim(text, buffers, scalars, wg_size, funcs).run(grid)
