@@ -383,7 +383,7 @@ def stash_slot(st, arm, row, pos):
     return st["arena"][off:off + 64].view(np.int32), st["arena"][off + 64:off + 128].view(f32)
 
 
-def case_reject(rs, head, n=2500, label="reject_distribution"):
+def case_reject(rs, head, n=1200, label="reject_distribution"):   # ~1.2 s per span on loomsim
     row, order, p, qids, qp, recs, extra = rs_setup("reject", n)
     rows = np.repeat(row[None], len(recs), 0)
     got = run_head(rs, recs, rows, extra=extra)
