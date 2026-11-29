@@ -15,7 +15,7 @@ cleanup() {
   if [ "${KTEST_KEEP:-0}" = 1 ]; then
     "$bin/python" "$here/ktest_select.py" drop . || echo "inputs kept (KTEST_KEEP=1): $PWD (page-cache drop failed)"
   elif [ "$rc" -eq 0 ]; then
-    find . -maxdepth 1 \( -name '*.npy' -o -name combined.loom \) \( -type f -o -type l \) -delete && echo "inputs removed (all passed; KTEST_KEEP=1 keeps them)"
+    find . -maxdepth 1 \( -name '*.npy' -o -name cases_linked.loom \) \( -type f -o -type l \) -delete && echo "inputs removed (all passed; KTEST_KEEP=1 keeps them)"
   elif [ -s failed_cases.txt ] && "$bin/python" "$here/ktest_select.py" prune . failed_cases.txt; then
     :
   else
@@ -33,11 +33,12 @@ arch=${DEVICE_ARCH:-$( (rocminfo 2>/dev/null | grep -o -m1 'gfx[1-9][0-9a-f]*' |
 [ -n "$arch" ] || arch=$( (amd-smi static --asic 2>/dev/null | grep -o -m1 'gfx[1-9][0-9a-f]*' | head -1) || true)
 echo "device arch: ${arch:-unknown}"
 "$bin/python" "$here/ktest_select.py" "$pkg/program/llm.loom" cases.loom-test cases_used.loom-test "$arch" || { echo "FAIL select: ktest_select.py failed, no cases run"; exit 1; }
-# One file (the cases' reference kernels sit past the package's ~160k lines: hrx-loom's 16-bit encoding ids, HRX-like E609 / E616).
-"$bin/python" "$here/ktest_select.py" combine "$pkg/program/llm.loom" cases_used.loom-test combined.loom \
-  || { echo "FAIL encodings: ktest_select.py combine refused combined.loom, no cases run"; exit 1; }
+# The cases are their own module, linked to the package by loom-test --library (each parse has its own 16-bit encoding ids:
+# HRX-like E609 / E616 hit them in a joined file; audit static-1129 W2); they declare the package symbols they use.
+"$bin/python" "$here/ktest_select.py" decls "$pkg/program/llm.loom" cases_used.loom-test cases_linked.loom \
+  || { echo "FAIL decls: ktest_select.py decls refused cases_linked.loom, no cases run"; exit 1; }
 "$bin/python" "$here/ktest_select.py" scope .   # full / subset / unknown (C11): HRX-like ktest_verdict.sh passes only full by default
-"$bin/loom-test" combined.loom --device=${DEVICE:-amdgpu} > out.json 2> err.txt
+"$bin/loom-test" cases_linked.loom --library="$pkg/program/llm.loom" --device=${DEVICE:-amdgpu} > out.json 2> err.txt
 grep -v '^{"format' err.txt | head -20
 "$bin/python" - <<'PY'
 import json, sys

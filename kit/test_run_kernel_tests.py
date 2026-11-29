@@ -30,7 +30,8 @@ def mkdtemp(prefix):
     return tempfile.mkdtemp(prefix=prefix, dir=TMP)
 import ktest_select as ks  # noqa: E402
 
-LIB = 'kernel.def export("g_a") @g_a(%n: index) {\n}\nkernel.def export("g_b") @g_b(%n: index) {\n}\n'
+LIB = ('kernel.def export("g_a") @g_a(%n: index) {\n} launch(%n_arg: index) {\n  kernel.return\n}\n'   # the generated form: the cases
+       'kernel.def export("g_b") @g_b(%n: index) {\n} launch(%n_arg: index) {\n  kernel.return\n}\n')   # declare g_a / g_b (ktest_select decls)
 
 
 def case(name, kernel, *files):
@@ -49,6 +50,7 @@ d = os.getcwd()
 for f in sorted(os.listdir(d)):
     if f.endswith(".npy"):
         open(os.path.join(d, f), "rb").read()
+assert any(a.startswith("--library=") and a.endswith("llm.loom") for a in sys.argv), sys.argv   # the cases link the package (W2)
 names = re.findall(r"check\.case public @(\w+)", open(sys.argv[1]).read())
 mode = os.environ.get("STUB_MODE", "pass")
 if mode == "nojson":

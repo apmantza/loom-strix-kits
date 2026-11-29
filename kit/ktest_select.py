@@ -13,9 +13,13 @@ text-only, comma-separated (empty: nothing changed), for a selected generation (
 Exit 1 with the reason when the changed set is unknown (an unreadable file, a row the gate could not judge: ERROR, an unknown
 verdict, or --cand / --base not the packages verdict.json beside the rows names): the caller then runs the full suite.
 
-       ktest_select.py combine LIB.loom CASES.loom-test OUT.loom             (run_kernel_tests.sh; any step that runs cases itself)
-writes LIB + CASES as one loom-test file, reordered by dual_target.encodings_first: the cases sit past the package's ~160k lines, so
-their encodings lie beyond hrx-loom's 16-bit SSA encoding ids (ENCODING/004; HRX-like E609, E616). Exit 1 when the reorder refuses.
+       ktest_select.py decls LIB.loom CASES.loom-test OUT.loom               (run_kernel_tests.sh; any step that runs cases itself)
+writes CASES behind a kernel.decl / func.decl for every LIB symbol they launch or call, so loom-test parses the cases as their own
+module and links the package with --library=LIB.loom (loom-test/main.c: each library is parsed on its own, then merge-linked).
+Each parse has its own 16-bit SSA encoding ids, so the cases' encodings no longer sit past the package's ~160k lines (ENCODING/004;
+HRX-like E609, E616: a joined file needed dual_target.encodings_first, the 'combine' step this replaces; audit static-1129 W2).
+Exit 1 when a referenced symbol is neither defined in CASES nor found in LIB in a form this reads (a kernel.def whose workload
+header and `} launch(...) {` line are one line each, a func.def on one line): the run would fail at link anyway.
 
        ktest_select.py scope [TESTDIR]                                       (run_kernel_tests.sh)
 prints 'ktest scope: full', 'ktest scope: subset (...)' or 'ktest scope: unknown (...)' from TESTDIR's ktest_scope.json (write_scope).
@@ -376,20 +380,38 @@ def prune_inputs(testdir, failed):
     return kept, removed
 
 
-def combine(lib, cases):
-    """LIB + CASES as one loom-test text, reordered so every encoding-typed line sits within hrx-loom's 16-bit value ids
-    (dual_target.encodings_first; ValueError when it cannot)"""
-    return dual_target.encodings_first(lib + cases)
+def decls(lib, cases):
+    """CASES preceded by the declarations of every LIB kernel and function they reference (loom-test --library=LIB links them;
+    the documented composition form: hrx-system loom/docs/src/guide/command-programs.md, 'Compose programs through exact contracts'). ValueError naming
+    each referenced symbol that cannot be declared"""
+    own = set(re.findall(r"(?m)^(?:kernel|func)\.def [^\n]*?@([\w.]+)\(", cases))
+    out, miss = [], []
+    for name in sorted(set(re.findall(r"(?:kernel\.launch|func\.call) @([\w.]+)", cases)) - own):
+        n = re.escape(name)
+        # the workload region ends at the kernel's own first `}` line: never search past it into the next kernel's launch line
+        m = re.search(r"(?m)^kernel\.def (?:target\(@\w+\) )?(?:export\(\"[\w.]+\"\) )?@" + n + r"(\([^\n]*\)) \{\n(?:(?!\})[^\n]*\n)*?"
+                      r"\} launch(\([^\n]*\)) \{$", lib)
+        if m:
+            out.append(f"kernel.decl @{name}{m.group(1)} launch{m.group(2)}\n")
+            continue
+        m = re.search(r"(?m)^func\.def (?:inline )?@" + n + r"(\([^\n]*\)(?: -> \([^\n]*\))?) \{$", lib)
+        if m:
+            out.append(f"func.decl @{name}{m.group(1)}\n")
+            continue
+        miss.append(name)
+    if miss:
+        raise ValueError(f"{len(miss)} referenced symbol(s) with no declarable definition in the library: {', '.join(miss[:8])}")
+    return "// declarations of the package symbols the cases use (ktest_select.py decls)\n" + "\n".join(out) + "\n" + cases
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["combine"]:
+    if sys.argv[1:2] == ["decls"]:
         if len(sys.argv) != 5:
             sys.exit(__doc__)
         try:
-            text = combine(open(sys.argv[2]).read(), open(sys.argv[3]).read())
+            text = decls(open(sys.argv[2]).read(), open(sys.argv[3]).read())
         except ValueError as e:
-            sys.exit(f"ktest_select: combine refused: {e}")
+            sys.exit(f"ktest_select: decls refused: {e}")
         open(sys.argv[4], "w", newline="\n").write(text)
         sys.exit(0)
     if sys.argv[1:2] == ["prune"]:
