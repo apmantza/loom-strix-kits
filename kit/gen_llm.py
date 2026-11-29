@@ -16,6 +16,7 @@ import json, math, os, subprocess, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import retired  # noqa: E402
+import textpass  # noqa: E402  fail-closed text rewrites (rules 4)
 retired.check()   # a retired switch (switch census 11-25) set to anything the kit no longer builds stops here, before the config is read
 from gen_gdn import gdn_geometry, gdn_kernels, recurrence_pf, split_qgate, chunk_mode, fused_mode  # noqa: E402
 from formats import SPLIT, SCALE_DIV  # noqa: E402
@@ -2003,10 +2004,13 @@ def live_row_scale(program):
     are computed), the epoch's token-row scales (g_row_scale_f16[%t]) take %info, so padding rows get scale 0."""
     import re as _re
     parts = _re.split(r"(?m)^(?=command\.def )", program)
-    for n, p in enumerate(parts):
-        if p.startswith("command.def public @llm_advance("):
-            parts[n] = _re.sub(r"kernel\.launch @g_row_scale_f16\[%t\]\(%t, (.*?)\) : \[index\]\(index, index, buffer, buffer, buffer\)",
-                               r"kernel.launch @g_row_scale_f16_live[%t](%t, %info, \1) : [index](index, buffer, index, buffer, buffer, buffer)", p)
+    adv = [n for n, p in enumerate(parts) if p.startswith("command.def public @llm_advance(")]
+    assert len(adv) == 1, f"live_row_scale: {len(adv)} @llm_advance programs"
+    for n in adv:   # fail closed: every g_row_scale_f16 launch of @llm_advance, whatever its operands, is converted
+        p = parts[n]
+        parts[n] = textpass.resub(r"kernel\.launch @g_row_scale_f16\[%t\]\(%t, (.*?)\) : \[index\]\(index, index, buffer, buffer, buffer\)",
+                                  r"kernel.launch @g_row_scale_f16_live[%t](%t, %info, \1) : [index](index, buffer, index, buffer, buffer, buffer)", p,
+                                  len(_re.findall(r"kernel\.launch @g_row_scale_f16\[", p)), "live_row_scale")
     return "".join(parts)
 
 # Live-row skip (prefill padding). An epoch runs at its power-of-two shape, so a 1026-token prompt at prefill chunk
@@ -6344,9 +6348,10 @@ if __name__ == "__main__":
             V, CHUNKS = _V, _CH
             _pm = _re.search(r"command\.def public @llm_" + gen_draft.DRAFT["kind"] + r"_propose\(\).*?\n\}\n", program, _re.S)
             _pt = head_wiring(_pm.group(0)) if PH_ONLY else _pm.group(0)
-            _pt = _re.sub(r"@(g_head_mv\w*_q8)\[", r"@\1" + _ps + "[", _pt)
+            # fail closed: every head matvec launch of the proposals (any suffix) moves to the copy's variant, and so does every select
+            _pt = textpass.resub(r"@(g_head_mv\w*_q8)\[", r"@\1" + _ps + "[", _pt, len(_re.findall(r"kernel\.launch @g_head_mv\w*\[", _pt)) or textpass.ANY, "phead_mv")
             if PHEAD_ROWS and PHEAD_ROWS[2] < V:
-                _pt = _pt.replace("@g_head_select[", "@g_head_select_p[")
+                _pt = textpass.sub(_pt, "@g_head_select[", "@g_head_select_p[", len(_re.findall(r"kernel\.launch @g_head_select\w*\[", _pt)) or textpass.ANY, "phead_select")
             program = program[:_pm.start()] + _pt + program[_pm.end():]
     if os.environ.get("ROW_SCALE_LIVE", "1") != "0":   # after quant_wiring (it matches g_row_scale_f16); =0 A/B it off
         program = live_row_scale(program)
@@ -6438,14 +6443,15 @@ if __name__ == "__main__":
             os.remove(hcfg)
     parts.append(program)
     text = "\n".join(parts)
-    if "_attention_flash2_partial\")" in text:   # the blocks a run covers in part: their kernel after each launch
-        text = re.sub(r"^( *)kernel\.launch @(\w+)_attention_flash2(_h\d+)?\[(.*)$",
-                      r"\g<0>\n\1kernel.launch @\2_attention_flash2_partial\3[\4",
-                      text, flags=re.M)
-    if "_attention_flash2_deep\")" in text:   # depth dispatch (gen_flash2.py): its deep pairs' kernel after each launch
-        text = re.sub(r"^( *)kernel\.launch @(\w+)_attention_flash2(_h\d+)?\[(.*)$",
-                      r"\g<0>\n\1kernel.launch @\2_attention_flash2_deep\3[\4",
-                      text, flags=re.M)
+    # every flash2 launch line, whatever its suffix: the partial / deep inserts below must pair each one (fail closed: a launch
+    # spelled another way, e.g. a new `_kv8` suffix, would otherwise run without its partial blocks, silently; audit W26)
+    _f2 = len(re.findall(r"(?m)^ *kernel\.launch @\w*_attention_flash2\w*\[", text))
+    for _kind in ("partial", "deep"):   # partial: the blocks a run covers in part; deep: depth dispatch's deep pairs (gen_flash2.py)
+        if f"_attention_flash2_{_kind}\")" in text:   # its kernel after each launch
+            if not _f2:
+                raise textpass.TextPassError(f"TEXT PASS flash2_{_kind}: g_*_attention_flash2_{_kind} is defined and nothing launches flash2")
+            text = textpass.resub(r"^( *)kernel\.launch @(\w+)_attention_flash2(_h\d+)?\[(.*)$",
+                                  rf"\g<0>\n\1kernel.launch @\2_attention_flash2_{_kind}\3[\4", text, _f2, f"flash2_{_kind}", flags=re.M)
     if FUSED_Q and os.environ.get("ROPE_QG") == "1" and "g_qk_rope_store_h" not in text and "g_qk_rope_store_swa" not in text:   # choice prefill.attn.rope_qg (rope_qg.py)
         from rope_qg import fuse as _rope_qg
         text, _nqg = _rope_qg(text)
@@ -6484,7 +6490,7 @@ if __name__ == "__main__":
             HEAD_PIECES.append(("%weights", _hk, _hk + "#v", _vs, VHEAD_PREP, "", V))
         _lib = prep_weights.library({e[:2] for e in entries.values()}, have=text)   # the converters (their stage programs are roots of the weight policy)
         if "config.decl @llm.prep_blocks" in text and "config.decl @llm.prep_blocks" in _lib:   # the proposal head's converters (spec_kernels) declared the shared configs already
-            _lib = _lib.replace("config.decl @llm.prep_blocks : i64\n\nconfig.decl @llm.prep_input : i64\n\n", "", 1)
+            _lib = textpass.sub(_lib, "config.decl @llm.prep_blocks : i64\n\nconfig.decl @llm.prep_input : i64\n\n", "", 1, "prep_decls")
         text += "\n" + _lib
         open(os.path.join(out_dir, "weights.loom"), "w", newline="\n").write(
             prep_weights.policy(entries, "the safetensors checkpoint's bf16 norms, A_log, dt_bias and conv1d" + (" and the MTP block's matrices" if MB_USED else "")
@@ -6511,7 +6517,8 @@ if __name__ == "__main__":
         # Only @llm_advance (prefill) keeps the converter branches and gets the scratch. Every other program (@llm_verify is
         # derived from the advance text) takes the else-branch: its epochs are a few rows per stream, never PF16_MIN_ROWS, and an
         # unused scratch there broke concurrent requests (E29/E30: garbage from the first verify step with 4 streams).
-        text = "".join(re.sub(r"(?m)^(  %gemm = index\.cmp uge, %t, [^\n]*\n)", lambda m: m.group(1) + _alloc, g, count=1)
+        # fail closed: @llm_advance gets the scratch at its one %gemm definition (zero or two: the scratch would be missing or doubled)
+        text = "".join(textpass.resub(r"(?m)^(  %gemm = index\.cmp uge, %t, [^\n]*\n)", lambda m: m.group(1) + _alloc, g, 1, "pf16_scratch")
                        if "@llm_advance()" in g.split("\n", 1)[0] else _pf16_strip(g) for g in _segs)
     import epi_fuse   # EPI_FUSE=1 (HRX-like E200): residual add in the output GEMMs' m256 epilogue + noh norms; unset: unchanged
     def _acc_m256(fmts):

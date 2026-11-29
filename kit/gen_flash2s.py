@@ -25,6 +25,7 @@ import subprocess
 import sys
 
 import retired
+import textpass  # fail-closed text rewrites (rules 4)
 
 retired.check()   # switch census 11-25
 
@@ -567,7 +568,7 @@ if PARTIAL:
                      + f"    view.store %ov{d}_{i}, %out_flat[%q_token, %dn{d}_{i}] : f32, view<[%tokens]x{QH * D}xf32>")
     E.append("  }\n")
     text = text[:i0] + "\n".join(E) + text[i1:]
-    text = text.replace(f'"{P}_attention_flash2") @{P}_attention_flash2(', f'"{P}_attention_flash2_partial") @{P}_attention_flash2_partial(', 1)
+    text = textpass.sub(text, f'"{P}_attention_flash2") @{P}_attention_flash2(', f'"{P}_attention_flash2_partial") @{P}_attention_flash2_partial(', 1, "flash2s_partial")
 SPLITK = PARTIAL and os.environ.get("FLASH2_SPLITK") == "1"   # L17 step 2b: the decode/verify split-K kernel
 if SPLITK:
     # g_attention_vsplit (DESIGN-L17 step 2b): the partial-tile kernel over one key split per workgroup z (64 splits) writing
@@ -577,10 +578,12 @@ if SPLITK:
     # block, so a token gets the same splits alone or in a span (I2). An empty split stores the neutral partial (-big, 0, 0).
     SK = 64
     MT = int(os.environ.get("FLASH2_SPLITK_MIN_TILES", "1"))   # minimum key tiles (32 keys) per split: fewer, fatter splits at short context
-    text = text.replace('"g_attention_flash2_partial") @g_attention_flash2_partial(', '"g_attention_vsplit") @g_attention_vsplit(', 1)
-    text = text.replace("kernel.launch.config workgroups(%tiles4, %ckv, %c1)", f"%csk_w = index.constant {SK} : index\n  kernel.launch.config workgroups(%tiles4, %ckv, %csk_w)", 1)
-    text = text.replace("%gate: buffer, %info: buffer, %tiles: buffer, %origins: buffer, %arena: buffer, %out: buffer)",
-                        "%part_ml: buffer, %info: buffer, %tiles: buffer, %origins: buffer, %arena: buffer, %part_acc: buffer)", 1)
+    # fail closed (rules 4): each of these is the split-K kernel's identity, grid or signature; a skipped one builds a kernel that
+    # links under the partial kernel's name, launches 1 split, or binds the partial buffers to the wrong slots
+    text = textpass.sub(text, '"g_attention_flash2_partial") @g_attention_flash2_partial(', '"g_attention_vsplit") @g_attention_vsplit(', 1, "vsplit_name")
+    text = textpass.sub(text, "kernel.launch.config workgroups(%tiles4, %ckv, %c1)", f"%csk_w = index.constant {SK} : index\n  kernel.launch.config workgroups(%tiles4, %ckv, %csk_w)", 1, "vsplit_grid")
+    text = textpass.sub(text, "%gate: buffer, %info: buffer, %tiles: buffer, %origins: buffer, %arena: buffer, %out: buffer)",
+                        "%part_ml: buffer, %info: buffer, %tiles: buffer, %origins: buffer, %arena: buffer, %part_acc: buffer)", 1, "vsplit_signature")
     old_kt = "  %key_tiles = index.div %key_tiles_round, %ckt : index\n"
     assert text.count(old_kt) == 1
     text = text.replace(old_kt, old_kt + f"""  %sk_id = kernel.workgroup.id<z> : index
@@ -671,10 +674,11 @@ if SPLITK:
     # self-listing, unconditional (the switch census 11-25 folded FLASH2_SPLITK_SELF: no recipe set its default 1 off; FLASH2_SPLITK_ANY needs it)
     assert text.count(LISTED) == 1
     text = text.replace(LISTED, SELF, 1)
-    text = text.replace("  %tile = index.assume %tile_id [lt(%tile_id, %tile_count4)] : index", "  %tile = index.assume %tile_id [lt(%tile_id, %tokens)] : index\n  %c2s = index.constant 2 : index", 1)
-    text = text.replace("kernel.launch.config workgroups(%tiles4, %ckv, %csk_w)", "kernel.launch.config workgroups(%tokens, %ckv, %csk_w)", 1)
-    text = text.replace("%tokens = index.assume %tokens_arg [range(%tokens_arg, 16, 8192), multiple_of(%tokens_arg, 16)] : index",
-                        "%tokens = index.assume %tokens_arg [range(%tokens_arg, 1, 8192)] : index")
+    # fail closed: a self-listing kernel left on the 16-aligned tile bound, grid or token contract reads wrong tiles (rules 4)
+    text = textpass.sub(text, "  %tile = index.assume %tile_id [lt(%tile_id, %tile_count4)] : index", "  %tile = index.assume %tile_id [lt(%tile_id, %tokens)] : index\n  %c2s = index.constant 2 : index", 1, "vsplit_self_tile")
+    text = textpass.sub(text, "kernel.launch.config workgroups(%tiles4, %ckv, %csk_w)", "kernel.launch.config workgroups(%tokens, %ckv, %csk_w)", 1, "vsplit_self_grid")
+    text = textpass.sub(text, "%tokens = index.assume %tokens_arg [range(%tokens_arg, 16, 8192), multiple_of(%tokens_arg, 16)] : index",
+                        "%tokens = index.assume %tokens_arg [range(%tokens_arg, 1, 8192)] : index", 1, "vsplit_self_tokens")
     # FLASH2_SPLITK_ANY=1 (HRX-like E141/E143): a tile starts at its leader's position, not at the leader's 16-position block.
     # Served verify spans (8 tokens) start anywhere, and half of them straddled a block: two leaders, each walking the whole
     # context (1.62 vs 3.01 ms served). Here a token leads when it starts a run, sits on the 16-token grid of the launch

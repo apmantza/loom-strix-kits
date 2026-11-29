@@ -63,6 +63,7 @@ TS = int(os.environ.get("FLASH2_TS") or (2 if D <= 128 and G <= 2 else 1))
 import sys  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mv_rows import flash2_deep_from  # noqa: E402
+import textpass  # noqa: E402  fail-closed text rewrites (rules 4)
 ROLE = os.environ.get("FLASH2_ROLE", "")
 PARTIAL = ROLE == "partial"
 DEEP = flash2_deep_from(_c) if T == "llm" and (ROLE or TS == 1) and not PARTIAL else 0
@@ -706,10 +707,10 @@ if os.environ.get("FLASH2_ENTRY", "bcast" if NF > 8 else "plain") == "bcast" and
     assert _old in text, "entry load not found"
     text = text.replace(_old, "  %entry32r = view.load %tiles_view[%entry_slot] : view<[%tokens]xi32> -> i32\n  %lane0 = scalar.constant 0 : i32\n  %entry32 = kernel.subgroup.broadcast %entry32r from %lane0 : i32, i32\n  %entry = index.cast %entry32 : i32 to index\n")
 out_path = os.environ.get("FLASH2_OUT", os.path.join(os.path.dirname(os.path.abspath(__file__)), "flash2.loom"))
-if ROLE == "deep":
-    text = text.replace(f'"{P}_attention_flash2") @{P}_attention_flash2(', f'"{P}_attention_flash2_deep") @{P}_attention_flash2_deep(', 1)
+if ROLE == "deep":   # fail closed: an unrenamed copy is a second @{P}_attention_flash2 (a link error only loom-serve would see)
+    text = textpass.sub(text, f'"{P}_attention_flash2") @{P}_attention_flash2(', f'"{P}_attention_flash2_deep") @{P}_attention_flash2_deep(', 1, "flash2_deep")
 elif PARTIAL:
-    text = text.replace(f'"{P}_attention_flash2") @{P}_attention_flash2(', f'"{P}_attention_flash2_partial") @{P}_attention_flash2_partial(', 1)
+    text = textpass.sub(text, f'"{P}_attention_flash2") @{P}_attention_flash2(', f'"{P}_attention_flash2_partial") @{P}_attention_flash2_partial(', 1, "flash2_partial")
 else:
     import subprocess
     subprocess.run([sys.executable, os.path.abspath(__file__)], check=True, env=dict(

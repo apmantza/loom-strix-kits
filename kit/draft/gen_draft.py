@@ -27,6 +27,10 @@ Adapted from hrx-loom-library (kernel/sequence/qwen3_8/accept.loom, model/Qwen/Q
 import json
 import os
 import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import textpass  # noqa: E402  kit/textpass.py: fail-closed text rewrites
 
 DRAFT = json.loads(os.environ.get("LLM_DRAFT") or "null")
 
@@ -941,7 +945,9 @@ def verify_program(program, g):
     body = (body[:sig_end] + "\n  %gate_cfg = config.get @llm.gated : index\n  %gate_zero = index.constant 0 : index\n"
             "  %not_gated = index.cmp eq, %gate_cfg, %gate_zero : index" + body[sig_end:])
     # every drafted token feeds the head: no last-layer output-row selection (gen_llm.last_out_select)
-    body = body.replace("%outsel_on = scalar.constant true : i1", "%outsel_on = scalar.constant false : i1")
+    # fail closed: a selection switch spelled another way would keep selecting rows in verification (drafted tokens lost silently)
+    body = textpass.sub(body, "%outsel_on = scalar.constant true : i1", "%outsel_on = scalar.constant false : i1",
+                        body.count("%outsel_on = "), "verify_outsel")
     GDN = g["GDN"]
     from gen_gdn import fold_enabled, defer_enabled, FOLD_W, FOLD_SPANS
     fold = bool(GDN) and fold_enabled(GDN)
@@ -956,8 +962,8 @@ def verify_program(program, g):
                       f"  %gbank{name}_size = index.scale %gbank_rows, %gbank{name}_row : index, offset -> offset\n"
                       f"  %gbank{name} = buffer.alloca<global> align(256) %gbank{name}_size : buffer\n")
         anchor = "  kernel.launch @g_token_info[%t]"
-        body = body.replace(anchor, f"  %gbank_w = index.constant {FOLD_W} : index\n  %gbank_cap = index.constant {FOLD_SPANS} : index\n"
-                            "  %gbank_s = index.min %spans, %gbank_cap : index\n  %gbank_rows = index.mul %gbank_s, %gbank_w : index\n" + banks + anchor, 1)
+        body = textpass.sub(body, anchor, f"  %gbank_w = index.constant {FOLD_W} : index\n  %gbank_cap = index.constant {FOLD_SPANS} : index\n"
+                            "  %gbank_s = index.min %spans, %gbank_cap : index\n  %gbank_rows = index.mul %gbank_s, %gbank_w : index\n" + banks + anchor, 1, "gdn_fold_banks")
         body = drop_fused_gdn(body)
         out, nconv, nrec = [], 0, 0
         for line in body.split("\n"):
@@ -981,7 +987,7 @@ def verify_program(program, g):
                "  %cap_size = index.scale %t, %cap_token_bytes : index, offset -> offset\n"
                "  %capture = buffer.alloca<global> align(256) %cap_size : buffer\n")
         anchor = "  kernel.launch @g_token_info[%t]"
-        body = body.replace(anchor, cap + anchor, 1)
+        body = textpass.sub(body, anchor, cap + anchor, 1, "gdn_capture_alloc")
         body = gdn_capture(body)
     # Generic recurrent replay (kits register it in gen_llm.MODEL_PARTS["replay"]; e.g. LFM2 short-conv,
     # reference/lfm2moe-example/gen_sconv.py): {"name", "match": prefix of the trunk launch that reads the
@@ -1000,7 +1006,7 @@ def verify_program(program, g):
                          f"  %rc_{spec['name']}_{bi} = buffer.alloca<global> align(256) %rc_{spec['name']}_{bi}_size : buffer\n"
                          for bi, (_, w) in enumerate(spec["buffers"]))
         anchor = "  kernel.launch @g_token_info[%t]"
-        body = body.replace(anchor, allocs + anchor, 1)
+        body = textpass.sub(body, anchor, allocs + anchor, 1, "replay_alloc")
         out, k = [], 0
         for line in body.split("\n"):
             if line.startswith(spec["match"]):

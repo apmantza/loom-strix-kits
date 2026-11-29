@@ -19,11 +19,7 @@ Every anchor must match its stated count, or the build stops (a rewrite that sil
 break)."""
 
 
-def _sub(text, old, new, count=1):
-    n = text.count(old)
-    if n != count:
-        raise SystemExit(f"FLASH2_HEADPACK: anchor found {n}x, want {count}: {old[:100]!r}")
-    return text.replace(old, new)
+from textpass import sub as _sub  # noqa: E402  exact-count anchors (folded onto kit/textpass.py)
 
 
 def headpack(text, nfh, kb_n):

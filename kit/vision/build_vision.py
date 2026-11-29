@@ -17,9 +17,8 @@ import preprocess as PP            # noqa: E402
 VBIT = 1 << 61   # chat state bit: this request renders through the generic per-message functions
 
 
-def _sub(text, old, new, count=1):
-    assert text.count(old) == count, (old[:120], text.count(old))
-    return text.replace(old, new)
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from textpass import sub as _sub  # noqa: E402  exact-count anchors (folded onto kit/textpass.py)
 
 
 def patch_control(text, custom_chat, vcfg, vc):
