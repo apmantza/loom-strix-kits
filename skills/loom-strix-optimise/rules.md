@@ -261,7 +261,7 @@ more bytes than Strata's' after checking only Strata's file; our generator's doc
   at the served layout. HRX-like E791 / E794: the compile on an 81,472-slot arena read 1.21x served for vsplit; live's own image on a
   262,144-slot arena read 1.02x queued and 1.00x with a host sync after every launch. The low clock a per-launch-sync harness shows
   (0.8-1.4 GHz, E487) was not that kernel's gap. A queued single-kernel loop at auto is not held by the power cap the whole model
-  hits: it ran 2.6-2.9 GHz against the served 2.17, so gate a harness run on busy >= 50 % and a clock at or above the served
+  hits: it ran 2.6-2.9 GHz against the served prefill 2.17 (decode serves ~2.50, HRX-like E883), so gate a harness run on busy >= 50 % and a clock at or above the served
   one, and report cycles beside wall time; a compute-bound kernel's wall time then reads faster than served.
 - Time kernels at the power level the server runs at (auto), never at profile_standard (the level for counters): at
   profile_standard decode matvecs turned compute-bound and two rewrites looked 2x faster (54 -> 102 GB/s); at auto both ran
