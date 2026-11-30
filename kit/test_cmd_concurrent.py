@@ -2,7 +2,8 @@
 """CMD_CONCURRENT (kit/cmd_concurrent.py; HRX-like E853 / E861): the projection groups' shape.
 Recurrences it guards: a command.concurrent region around a projection's GEMM branch (on the prefill f16-scratch path q, k and v
 each convert into the one %pf16a scratch: concurrent siblings would race on it, since Loom adds no dependency edge for shared
-storage); a projection block of another shape (no matvec branch, a second top-level else) wrapped half-way instead of refused.
+storage); a child's own launches left as siblings once Loom folds its scf.if (the prefill GDN z block's g_deq16 into
+%pf16a and the GEMM reading it: caught by rw_proof on the folded @llm_advance, builtin-adopt-1130); a projection block of another shape (no matvec branch, a second top-level else) wrapped half-way instead of refused.
 With a program (PROGRAM.loom, a CMD_CONCURRENT=1 package's llm.loom): every attention layer of @llm_advance and @llm_verify has
 its q / k / v matvecs in one region inside the `scf.if %mm` else branch and no GEMM inside any region; every GDN layer has the
 two regions {qkv, alpha, beta} and {recurrence, z}.
@@ -72,7 +73,8 @@ def unit():
     two = q.rstrip("\n")[:-1] + "} else {\n  }\n"
     check(refuses(lambda: cmd_concurrent.split_mm(two), "two top-level else"), "split_mm refuses a second top-level else")
     g = cmd_concurrent.group(["  a\n", "  b"]).split("\n")
-    check(g[0] == "  command.concurrent {" and g[1:3] == ["  a", "  b"] and g[3] == "  }", "group: children kept verbatim")
+    check(g[:8] == ["  command.concurrent {", "  command.serial {", "  a", "  }", "  command.serial {", "  b", "  }", "  }"],
+          "group: each child verbatim in its own command.serial (a folded scf.if must not make a child's own launches siblings)")
 
 
 def program(path, natt, ngdn):

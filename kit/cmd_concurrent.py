@@ -23,9 +23,13 @@ ON = os.environ.get("CMD_CONCURRENT", "0").strip().lower() not in ("", "0", "fal
 
 def group(blocks):
     """blocks (each one or more complete statements, 2-space top level, newline-terminated or not) inside one
-    command.concurrent. Children keep their text and indentation (Loom text is not indentation-sensitive), so the
-    generator's later fail-closed passes see the same lines they match today."""
-    body = "".join(b if b.endswith("\n") else b + "\n" for b in blocks)
+    command.concurrent, each block in its own command.serial: Loom flattens and canonicalizes the command program before it
+    schedules (guide/command-programs.md 'Specialize the subgraph as one program'), so a block's `scf.if` folds away and its
+    launches would become siblings of the other blocks' launches AND of each other. The prefill f16-scratch path converts the
+    weight into %pf16a and then runs the GEMM on it: without the serial wrapper the GEMM and its own conversion race (HRX-like
+    builtin-adopt-1130: the folded @llm_advance at 4,096 tokens failed rw_proof exactly there). Children keep their text and
+    indentation (Loom text is not indentation-sensitive), so the generator's later fail-closed passes see the same lines."""
+    body = "".join("  command.serial {\n" + (b if b.endswith("\n") else b + "\n") + "  }\n" for b in blocks)
     return "  command.concurrent {\n" + body + "  }\n"
 
 
