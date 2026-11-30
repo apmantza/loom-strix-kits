@@ -15,15 +15,9 @@ V late   V(kt)'s dequant moves to its use (the V^T staging after the S MMAs) and
     barrier 1 (E110: source order is not kept), so the V loads are waited before the S MMAs (HRX-like E144; it replaced a
     data-dependency pin on an S element, E123, ROCm/hrx-system#3491/#3500).
 
-FLASH2_KV8_KVSEL=0  (HRX-like E629; A/B switch, off by default: '1' or unset returns the text unchanged) the hot loop stores
-    K(kt) and V(kt) to LDS without `scf.select %key_valid`. Exact: the hot loop runs kt < kt_hot = key_tiles - 1 with
-    key_tiles = (key_count + 31) / 32 and key_count = pos_last - key_low + 1, so its largest key_pos = key_low + 32 kt + st_key
-    (st_key = workitem % 32) is key_low + 32 (key_tiles - 1) - 1 <= key_low + key_count - 2 < pos_last: key_valid is true on
-    every hot-loop lane and the select returns its first operand. The peeled last tile (_pt) keeps its selects (its keys past
-    pos_last read stale or poisoned slots: the stale_kv kernel tests). g_attention_flash2 only (F16O_O's _f16o copy is made
-    from it afterwards): the split-K partial kernel bounds key_valid by %pos_hi (the live verify tokens), not by the %pos_last
-    its tiles are counted from. Every line of that argument is an anchor (KVSEL_GUARD): a kernel whose bounds differ stops the
-    build. Static (HRX-like W/static-1126/f16a/kv8probe): flash2_f16o hot loop 619 -> 583 VALU per wave-tile, prefetch kept.
+The hot-loop `scf.select %key_valid` (the retired FLASH2_KV8_KVSEL=0 pass, HRX-like E629) is no longer a text edit: the
+generator states the hot copy's key bound as an `index.assume` fact (flash2_peel.hot_key_fact) and Loom folds the selects
+(HRX-like E845 / E856).
 
 Every anchor must match exactly once per kernel and at least one kernel must match, or the build stops (a regex pass
 that silently skips a new shape is a contract break: AGENTS.md section 4)."""
@@ -85,42 +79,8 @@ def _kcarry(L, name, res="_hot", variants=("", "_pt")):
                   f"{ind}{out} = vector.mulf %{t}_f, %{t}_ss : vector<32xf16>"]
 
 
-# FLASH2_KV8_KVSEL=0: the exactness argument, line for line (see the module doc); the kernels it may rewrite
-KVSEL_KERNELS = ("g_attention_flash2",)   # not _partial: its key_valid compares against %pos_hi
-KVSEL_GUARD = ("%ckt_less = index.constant 31 : index",
-               "%ckt = index.constant 32 : index",
-               "%key_span = index.sub %pos_last, %key_low : index",
-               "%key_count_value = index.add %key_span, %c1 : index",
-               "%key_tiles_round = index.add %key_count, %ckt_less : index",
-               "%key_tiles = index.div %key_tiles_round, %ckt : index",
-               "%kt_hot = index.sub %key_tiles, %c1 : index",
-               "%st_key = index.rem %workitem, %c32 : index",
-               "%tile_first = index.madd %kt, %ckt, %key_low : index",
-               "%key_pos = index.add %tile_first, %st_key : index",
-               "%key_valid = index.cmp ule, %key_pos, %pos_last : index")
-KVSEL_SELECTS = (("%pfk_s = scf.select %key_valid, %pfk_dq, %kz : vector<32xf16>", "%pfk_dq", "%pfk_s"),
-                 ("%pfv_s = scf.select %key_valid, %vh_v, %kz : vector<32xf16>", "%vh_v", "%pfv_s"))
-
-
-def _kvsel(L, name):
-    for g in KVSEL_GUARD:
-        _one(L, lambda ln, g=g: ln.strip() == g, g, name)
-    h = _one(L, lambda ln: "= scf.for %kt = [%c0 to %kt_hot step %c1](" in ln, "hot loop over [0, kt_hot)", name)
-    end = next((i for i in range(h + 1, len(L)) if L[i].startswith("  }")), len(L))
-    for what in ("%tile_first = ", "%key_pos = ", "%key_valid = "):   # the bound lines must be the hot loop's own
-        if not h < _one(L, lambda ln, w=what: ln.strip().startswith(w), what, name) < end:
-            sys.exit(f"kv8_late: {name}: {what.strip()} is not in the hot loop")
-    for sel, src, use in KVSEL_SELECTS:   # SSA: a value defined in the loop body is used only there
-        del L[_one(L, lambda ln, sel=sel: ln.strip() == sel, sel, name)]
-        for j in range(h, len(L)):
-            L[j] = re.sub(re.escape(use) + r"\b", src, L[j])
-
-
 def apply(text):
-    kvsel = os.environ.get("FLASH2_KV8_KVSEL", "1")
-    if kvsel not in ("0", "1"):
-        sys.exit(f"kv8_late: FLASH2_KV8_KVSEL={kvsel!r} (0 drops the hot loop's key_valid selects, 1 or unset keeps them)")
-    done, sel = [], []
+    done = []
     for name, (res, variants) in KERNELS.items():
         m = re.search(r'^kernel\.def (?:target\(@rdna3\) )?export\("' + name + r'"\).*?\n\} launch\(.*?\n\}\n', text, re.S | re.M)
         if not m:
@@ -128,14 +88,9 @@ def apply(text):
         L = m.group(0).split("\n")
         _vlate(L, name, variants=variants)
         _kcarry(L, name, res, variants)
-        if kvsel == "0" and name in KVSEL_KERNELS:
-            _kvsel(L, name)
-            sel.append(name)
         text = text.replace(m.group(0), "\n".join(L), 1)
         done.append(name)
     if not done:
         sys.exit("kv8_late: KV8 with FLASH2_PF11 but no prefill flash kernel found")
-    if kvsel == "0" and not sel:
-        sys.exit("kv8_late: FLASH2_KV8_KVSEL=0 but no g_attention_flash2 to rewrite")
-    print(f"KV8 late: kcarry vlate-fence on {', '.join(done)}" + (f"; key_valid selects dropped in the hot loop of {', '.join(sel)}" if sel else ""), file=sys.stderr)
+    print(f"KV8 late: kcarry vlate-fence on {', '.join(done)}", file=sys.stderr)
     return text

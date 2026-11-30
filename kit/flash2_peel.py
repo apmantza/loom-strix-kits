@@ -9,6 +9,27 @@ the body follows the loop for the last tile, with the masked path.
 """
 import re
 
+HOT_KEY = "%key_valid = index.cmp ule, %key_pos, %pos_last : index"
+
+
+def hot_key_fact(lines):
+    """gfx11 g_attention_flash2's hot copy: the key bound as a Loom fact (HRX-like E845 / E856; loom/docs/src/guide/
+    facts-and-specialization.md, 'Range endpoints may be SSA values'). The hot loop runs kt < kt_hot = key_tiles - 1 with
+    key_tiles = ceil(key_count / KT), key_count = pos_last - key_low + 1 and st_key = workitem % KT, so its largest key_pos =
+    key_low + KT (key_tiles - 1) - 1 <= key_low + key_count - 2 < pos_last: every hot-loop key is in [key_low, pos_last].
+    `index.assume` states that, and Loom folds the copy's `scf.select %key_valid` (on 0.3.0 flash2_f16o compiles byte-identical
+    to what the retired FLASH2_KV8_KVSEL=0 text pass produced). The peeled last tile keeps the plain compare (its keys past
+    pos_last read stale or poisoned slots: the stale_kv kernel tests). Not for the split-K partial kernel: its key_valid bounds
+    keys by %pos_hi, not the %pos_last its tiles are counted from (no line matches there, and the copy is refused)."""
+    hits = [i for i, ln in enumerate(lines) if ln.strip() == HOT_KEY]
+    if len(hits) != 1:
+        raise SystemExit(f"flash2_peel.hot_key_fact: expected one '{HOT_KEY}' in the hot copy, found {len(hits)}")
+    i = hits[0]
+    ind = lines[i][:len(lines[i]) - len(lines[i].lstrip())]
+    return lines[:i] + [f"{ind}%key_pos_a = index.assume %key_pos [range(%key_pos, %key_low, %pos_last)] : index",
+                        f"{ind}%key_valid = index.cmp ule, %key_pos_a, %pos_last : index"] + lines[i + 1:]
+
+
 HEADER = re.compile(r"^(?P<ind> *)%m_final, %l_final, (?P<outs>[^=]*) = scf\.for %kt = \[%c0 to %key_tiles step %c1\]\((?P<args>.*)\) -> \((?P<types>.*)\) \{$")
 
 

@@ -811,6 +811,8 @@ if os.environ.get("FLASH2_PEEL", "1") == "1" and not EDGE_ZERO and B_MODE != "2"
     if R4 and os.environ.get("FLASH2_HOT", os.environ.get("FLASH2_TRIM", "0")) == "1":   # gfx12 twin: the hot copy skips the validity / mask selects (flash2_trim.py)
         from flash2_trim import hot as _trim_hot
         _hot = lambda ls: _trim_hot(ls, D == 512)
+    if not R4 and not PARTIAL and os.environ.get("FLASH2_PF11", "0") == "1":   # gfx11 g_attention_flash2: the hot copy's keys are <= pos_last, as a fact (flash2_peel.hot_key_fact; HRX-like E845 / E856)
+        from flash2_peel import hot_key_fact as _hot
     text = peel_last_tile(text, _hot)
     if not R4 and not PARTIAL and os.environ.get("FLASH2_SX11", "0") == "1":   # gfx11 g_attention_flash2: S partials exchanged as lane vectors (flash2_trim.sx11)
         from flash2_trim import sx11, sxh

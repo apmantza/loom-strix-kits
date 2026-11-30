@@ -19,6 +19,8 @@ RETIRED = {
     "FLASH2_KV8_VLATE": (("2",), ("KV8", "FLASH2_PF11"), ()),
     "KV8_LAYOUT": (("2",), ("KV8",), ()),
     "KV8_SPLIT_VZERO": (("1",), (), ("KV8",)),   # the KV8 guard (E444) is always on; without KV8 it still selects the f16 clamp
+    # folded into FLASH2_PF11 as an index.assume fact in the hot copy (flash2_peel.hot_key_fact; E629 -> E845 / E856)
+    "FLASH2_KV8_KVSEL": (("0",), ("KV8", "FLASH2_PF11"), ()),
     # folded into FLASH2_SX11 (E462 / E477)
     "FLASH2_SXH": (("1",), ("FLASH2_SX11",), ()),
     # folded defaults (no recipe set them off)
