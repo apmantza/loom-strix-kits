@@ -41,7 +41,7 @@ usage: hsaco_run.py [--loom FILE --workload k=v,...] [--grid X,Y,Z] --kernel NAM
                     [--pre NAME=OBJ [--pre-workload NAME:k=v | --pre-grid NAME:X,Y,Z] [--pre-scalar NAME:k=v]] [--sync | --queued]
                     [--dry-run] LABEL=OBJ.hsaco [LABEL=OBJ ...]"""
 import os
-import argparse, ctypes as C, hashlib, math, re, statistics, struct, sys, time
+import argparse, ctypes as C, hashlib, math, random, re, statistics, struct, sys, time
 
 import msgpack
 import numpy as np
@@ -501,8 +501,43 @@ class Hip:
         return ms.value
 
 
+def launch_order(n, order="fixed"):
+    """the cyclic arm sequence the timed loop repeats. 'fixed': 0..n-1, every arm once per round, so each arm always follows the
+    same arm. 'balanced': an Eulerian circuit of the complete directed graph on the arms with self-loops (n * n launches), so every
+    ordered pair (a, b) is adjacent exactly once per cycle: each arm follows every arm, itself included, equally often (and the
+    circuit is chosen even at lag 2 and in time). Why
+    (HRX-like E858): in a fixed order an arm's time carries its predecessor's residue; q295's decode arms after rec_nold read +6 us
+    of 25 and the A/A pair 1.112 / 0.849 by order; q293's combo moved ~8 % between orders."""
+    if order == "fixed":
+        return list(range(n))
+    if order != "balanced":
+        sys.exit(f"--order {order!r}: fixed or balanced")
+
+    def circuit(seed):                                      # Hierholzer over the n * n edges, neighbours in a seeded order
+        rnd = random.Random(seed)
+        out = {a: rnd.sample(range(n), n) for a in range(n)}
+        stack, circ = [0], []
+        while stack:
+            v = stack[-1]
+            if out[v]:
+                stack.append(out[v].pop())
+            else:
+                circ.append(stack.pop())
+        return circ[::-1][:-1]                              # closed walk 0 ... 0; the last edge wraps to the start
+
+    def unevenness(s):                                      # (worst lag-2 pair count off 1, worst arm's mean position off centre)
+        L, lag2 = len(s), {}
+        for i in range(L):
+            lag2[s[i], s[(i + 2) % L]] = lag2.get((s[i], s[(i + 2) % L]), 0) + 1
+        return (max(abs(lag2.get((a, b), 0) - 1) for a in range(n) for b in range(n)),
+                max(abs(statistics.mean(i for i, x in enumerate(s) if x == a) - (L - 1) / 2) / L for a in range(n)))
+    # lag 1 is exact in every circuit; of 256 seeded ones keep the most even at lag 2 and in time (a plain circuit front-loads
+    # the last arm: one cycle of q293's 8 arms is 21 s, so drift would load one arm), deterministically
+    return min((circuit(sd) for sd in range(256)), key=unevenness)
+
+
 def measure(dev, fns, meta, alias, scalars, bufspec, host, rot, copies, compare=(), save=(), reps=20, warmup=3, anchor=0,
-            drift=0.10, arm_host=None, pre=(), mode="sync", sync_every=64):
+            drift=0.10, arm_host=None, pre=(), mode="sync", sync_every=64, order="fixed"):
     """Allocate (rotated buffers: COPIES page-aligned copies in one block, each filled from the same host bytes; ARM_HOST {label:
     {buffer: bytes}}: that arm's own allocation of the buffer, copied the same way), launch every object once per copy (outputs of
     every copy kept for --compare), then time WARMUP + REPS interleaved rounds, launch j on copy j mod COPIES. Returns (result dict,
@@ -512,7 +547,9 @@ def measure(dev, fns, meta, alias, scalars, bufspec, host, rot, copies, compare=
     when COPIES > 1 (rotation_plan(producer=True)), else copy 0, the buffers they just wrote.
     MODE 'sync': the host waits after every timed launch (dev.timed). 'queued': each round enqueues pre..., event, target, event with
     no host sync; one sync per SYNC_EVERY rounds, after which that ring of event pairs is read; result['warmup_s'] is the wall time of
-    the warm-up rounds. result['loop_wall']: [start, end] of the timed rounds in epoch seconds (the telemetry samples to read)."""
+    the warm-up rounds. result['loop_wall']: [start, end] of the timed rounds in epoch seconds (the telemetry samples to read).
+    ORDER (launch_order): the arm sequence; a round is len(fns) consecutive launches of it, so every arm is launched WARMUP + REPS
+    times either way ('balanced' needs REPS a multiple of len(fns)). result['pred']: each timed launch's predecessor label."""
     arm_host = arm_host or {}
     if mode not in ("sync", "queued"):
         sys.exit(f"timing mode {mode!r}: sync or queued")
@@ -576,20 +613,33 @@ def measure(dev, fns, meta, alias, scalars, bufspec, host, rot, copies, compare=
                 rc = 1
         if len(tcopies) > 1 and rc == 0:
             lines.append(f"compare {name}: all {len(tcopies)} copies equal, every object")
+    order_kind = order
     times = {lab: [] for lab, _ in fns}
     order = {lab: [] for lab, _ in fns}
+    pred = {lab: [] for lab, _ in fns}
+    n = len(fns)
+    seq = launch_order(n, order_kind)
+    if order_kind == "balanced" and reps % n:
+        sys.exit(f"--order balanced: --reps {reps} is not a multiple of the {n} arms (each arm must follow every arm equally often)")
+    sched = [(k // n - warmup, fns[seq[k % len(seq)]]) for k in range((warmup + reps) * n)]   # (round, arm), round < 0: warm-up
+    prev = [None]
+
+    def note(lab, r, c, ms=None):
+        if r >= 0:
+            if ms is not None:
+                times[lab].append(ms)
+            order[lab].append(c); pred[lab].append(prev[0])
+        prev[0] = lab
     j, warmup_s, loop_wall = 0, None, [None, None]
     if mode == "sync":
-        for r in range(-warmup, reps):                     # interleaved: every object once per round, each launch the next copy
-            if r == 0:
+        for k, (r, (lab, fn)) in enumerate(sched):         # interleaved: every object once per round, each launch the next copy
+            if r == 0 and k % n == 0:
                 loop_wall[0] = time.time()
-            for lab, fn in fns:
-                c = tcopies[j % len(tcopies)]
-                j += 1
-                run_pre(lambda f, pp, g, b: dev.enqueue(f, pp, g, b))
-                ms = dev.timed(fn, preps[lab][c])
-                if r >= 0:
-                    times[lab].append(ms); order[lab].append(c)
+            c = tcopies[j % len(tcopies)]
+            j += 1
+            run_pre(lambda f, pp, g, b: dev.enqueue(f, pp, g, b))
+            ms = dev.timed(fn, preps[lab][c])
+            note(lab, r, c, ms)
         loop_wall[1] = time.time()
     else:
         ring, pending, since = dev.events(len(fns) * sync_every), [], 0
@@ -597,34 +647,34 @@ def measure(dev, fns, meta, alias, scalars, bufspec, host, rot, copies, compare=
         def drain():
             dev.sync()
             for lab, k, c in pending:
-                times[lab].append(dev.elapsed(*ring[k])); order[lab].append(c)
+                times[lab].append(dev.elapsed(*ring[k]))
             pending.clear()
         t0, warmup_s = time.perf_counter(), 0.0
-        for r in range(-warmup, reps):
-            if r == 0 and warmup:                          # the warm-up's end: its wall time is the step's >= 1 s check
+        for i, (r, (lab, fn)) in enumerate(sched):
+            if i % n == 0 and r == 0 and warmup:           # the warm-up's end: its wall time is the step's >= 1 s check
                 drain(); since = 0; warmup_s = time.perf_counter() - t0
-            if r == 0:
+            if i % n == 0 and r == 0:
                 loop_wall[0] = time.time()
-            for lab, fn in fns:
-                c = tcopies[j % len(tcopies)]
-                j += 1
-                run_pre(lambda f, pp, g, b: dev.enqueue(f, pp, g, b))
-                if r < 0:
-                    dev.enqueue(fn, preps[lab][c])
-                    continue
-                k = len(pending)
-                dev.record(ring[k][0]); dev.enqueue(fn, preps[lab][c]); dev.record(ring[k][1])
-                pending.append((lab, k, c))
-            since += 1
-            if since == sync_every:
-                drain(); since = 0
+            c = tcopies[j % len(tcopies)]
+            j += 1
+            run_pre(lambda f, pp, g, b: dev.enqueue(f, pp, g, b))
+            if r < 0:
+                dev.enqueue(fn, preps[lab][c]); note(lab, r, c)
+                continue
+            k = len(pending)
+            dev.record(ring[k][0]); dev.enqueue(fn, preps[lab][c]); dev.record(ring[k][1])
+            pending.append((lab, k, c)); note(lab, r, c)
+            if i % n == n - 1:
+                since += 1
+                if since == sync_every:
+                    drain(); since = 0
         drain()
         loop_wall[1] = time.time()
         if warmup and not reps:                            # warm-up only
             warmup_s = time.perf_counter() - t0
     anc = anchor_drift(times[fns[0][0]], anchor, drift)
     return {"times": times, "copy_order": order, "anchor": anc, "compare": lines, "mode": mode, "warmup_s": warmup_s,
-            "loop_wall": loop_wall}, rc
+            "loop_wall": loop_wall, "pred": pred, "order": order_kind}, rc
 
 
 HYPOTHESIS = ("hypothesis: an isolated harness figure diagnoses; only the seeded served bench (agent bench) decides "
@@ -670,6 +720,9 @@ def main():
     ap.add_argument("--pre-grid", action="append", default=[], help="NAME:X,Y,Z: a predecessor's grid (instead of its --loom region)")
     ap.add_argument("--pre-workload", action="append", default=[], help="NAME:k=v,...: a predecessor's workload values (default --workload)")
     ap.add_argument("--pre-scalar", action="append", default=[], help="NAME:k=v,...: a predecessor's scalars (no default)")
+    ap.add_argument("--order", choices=("fixed", "balanced"), default="fixed", help="arm sequence: 'fixed' (every round in the "
+                    "given order) or 'balanced' (every arm follows every arm equally often; --reps a multiple of the arm count; "
+                    "per-predecessor medians in the JSON: HRX-like E858)")
     tm = ap.add_mutually_exclusive_group()
     tm.add_argument("--sync", dest="mode", action="store_const", const="sync", help="host sync after every timed launch (default for "
                     "now; idles the GPU between launches, HRX-like E487)")
@@ -783,6 +836,9 @@ def main():
               + (f" = 2 x {llc[0] / 2**20:.0f} MiB, {llc[1]}" if llc else "") + f"); single: {rinfo['single']}; "
               f"{total / 2**30:.2f} GiB of {free[1]}" + ("  (1 copy: the inputs alone reach the target)" if copies == 1 else "")
               + (f"; predecessors write producer copy 0, the target reads copies 1..{copies - 1}" if rinfo["producer_copy"] else ""))
+    if a.order == "balanced" and a.reps % len(labels):
+        sys.exit(f"--order balanced: --reps {a.reps} is not a multiple of the {len(labels)} arms")
+    print(f"  order: {a.order}" + ("  (every arm follows every arm equally often: HRX-like E858)" if a.order == "balanced" else ""))
     print(f"  timing: {a.mode}" + ("  (host sync after every timed launch: the GPU idles between launches, HRX-like E487)" if a.mode == "sync" else
                                     f"  (one sync per 64 rounds; warm-up {a.warmup} rounds, its wall seconds printed)"))
     if a.dry_run:
@@ -797,7 +853,7 @@ def main():
     fns = [(lab, hip.load(p, kname[lab])) for lab, p in objs]
     pre = [{**p, "fn": hip.load(p["obj"], p["name"])} for p in pres]
     res, rc = measure(hip, fns, metas[0], alias, scalars, bufspec, host, rot if rspec else [], copies, a.compare, a.save,
-                      a.reps, a.warmup, a.anchor, a.drift, arm_host, pre, a.mode)
+                      a.reps, a.warmup, a.anchor, a.drift, arm_host, pre, a.mode, order=a.order)
     for l in res["compare"]:
         print(l)
     if res["warmup_s"] is not None:
@@ -809,6 +865,10 @@ def main():
         med = statistics.median(t)
         gbs = f"  {a.bytes / (med * 1e-3) / 1e9:7.1f} GB/s" if a.bytes else ""
         arms[lab] = {"median_ms": med, "best_ms": min(t), "ratio": med / base, "times_ms": t, "status": "hypothesis"}
+        bp = {}
+        for x, q in zip(t, res["pred"][lab]):
+            bp.setdefault(q or "-", []).append(x)
+        arms[lab]["by_pred"] = {q: statistics.median(v) for q, v in bp.items()}   # carryover: this arm's median after each predecessor
         if anc and anc["flagged"]:
             keep = [x for i, x in enumerate(t) if i not in set(anc["flagged"])]
             arms[lab]["median_unflagged_ms"] = statistics.median(keep) if keep else None
@@ -822,7 +882,7 @@ def main():
         import json
         out = {"status": HYPOTHESIS, "kernel": a.kernel, "grid": grid, "block": block, "power_level": lv, "reps": a.reps,
                "warmup": a.warmup, "rotation": rinfo, "anchor": anc, "arms": arms, "copy_order": res["copy_order"],
-               "compare": res["compare"], "exit": rc, "arm_kernel": kname, "arm_buf": arm_bufs, "mode": a.mode,
+               "compare": res["compare"], "exit": rc, "arm_kernel": kname, "arm_buf": arm_bufs, "mode": a.mode, "order": a.order,
                "warmup_s": res["warmup_s"], "loop_wall": res["loop_wall"], "pre": [{"name": p["name"], "object": p["obj"], "sha256": p["sha256"], "grid": p["grid"],
                                                     "block": p["block"], "binds": plan[p["name"]]} for p in pres]}
         json.dump(out, open(a.json, "w"), indent=1)

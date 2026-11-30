@@ -11,7 +11,7 @@
   - a buffer smaller than the kernel's view of it launched anyway (q104 11-22: a GPU fault naming no buffer): view_needs sizes
     each zero-offset view from the source and the given scalars.
 usage: test_hsaco_run.py PROGRAM.loom CODE_OBJECT_DIR"""
-import glob, os, re, subprocess, sys
+import glob, os, re, statistics, subprocess, sys
 
 H = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, H)
@@ -276,6 +276,75 @@ def seq_setup():
     return n, mt, hr.bind_names(mt, None)[1], spec, host, pre, arms
 
 
+def order_checks():
+    """--order (launch_order, measure's ORDER, the per-predecessor record). Recurrence (HRX-like E858): in a fixed arm order every arm
+    always follows the same arm, so a predecessor's residue lands on one arm only: q295's decode arms launched after rec_nold read
+    +6 us of 25 and the A/A pair base2 / base 1.112 forward vs 0.849 reverse; q293's combo moved ~8 % with the order. The fake device
+    adds that residue (0.3 ms on the launch after arm N); A and B are the same kernel (an A/A pair) with N between them."""
+    n, mt, at, spec, host, _, _ = seq_setup()
+    for k in range(1, 10):
+        s = hr.launch_order(k, "balanced")
+        pairs = [(s[i], s[(i + 1) % len(s)]) for i in range(len(s))]
+        ok(len(s) == k * k and sorted(pairs) == [(a, b) for a in range(k) for b in range(k)],
+           f"balanced {k} arms: every ordered pair adjacent exactly once per {k * k}-launch cycle")
+    ok(hr.launch_order(5, "balanced") == hr.launch_order(5, "balanced") and hr.launch_order(4) == [0, 1, 2, 3],
+       "the balanced order is deterministic; fixed is the given order")
+    s8 = hr.launch_order(8, "balanced")
+    spread = max(abs(sum(i for i, x in enumerate(s8) if x == a) / 8 - 31.5) for a in range(8))
+    ok(spread < 0.25 * 64, f"balanced 8 arms: no arm front-loaded in the cycle (worst mean position {spread:.1f} launches off centre)")
+    worst2 = {}
+    for k in (3, 4, 6, 7, 8):
+        s2, c2 = hr.launch_order(k, "balanced"), {}
+        for i in range(len(s2)):
+            c2[s2[i], s2[(i + 2) % len(s2)]] = c2.get((s2[i], s2[(i + 2) % len(s2)]), 0) + 1
+        worst2[k] = max(c2.values())
+    ok(all(v <= 2 for v in worst2.values()), f"balanced: no ordered pair two launches apart more than twice per cycle "
+       f"(q295's residue reached lag 2: +2 us; worst per arm count {worst2})")
+
+    class CarryDev(FakeDev):
+        def _run(self, kind, fn, prep):
+            lab = getattr(fn, "label", "?")
+            extra = 0.3 if kind != "launch" and getattr(self, "last", None) == "N" else 0.0
+            fn(self.mem, prep); self.clock += getattr(fn, "ms", 1.0) + extra
+            self.ops.append((kind, lab)); self.packets.append((kind, lab, prep))
+            if kind != "launch":
+                self.last = lab
+
+        def timed(self, fn, prep):
+            c0 = self.clock; self._run("timed", fn, prep); self.ops.append(("sync",))
+            return self.clock - c0
+    import struct, numpy as np
+
+    def k(label):
+        def f(mem, ka):
+            a0, a1, a2 = struct.unpack_from("<QQQ", ka, 0); m, = struct.unpack_from("<i", ka, 24)
+            mem[a2:a2 + m] = ((mem[a0:a0 + m].astype(np.int32) + mem[a1:a1 + m]) % 256).astype(np.uint8)
+        f.label, f.ms = label, 1.0
+        return f
+    fwd = [("A", k("A")), ("N", k("N")), ("B", k("B"))]
+    for mode in ("sync", "queued"):
+        rat = {}
+        for name, arms in (("forward", fwd), ("reverse", fwd[::-1])):
+            for order in ("fixed", "balanced"):
+                res, _ = hr.measure(CarryDev(), arms, mt, at, {"n": n}, spec, host, [], 1, reps=6, warmup=3, mode=mode, order=order)
+                t = res["times"]
+                rat[name, order] = statistics.median(t["B"]) / statistics.median(t["A"])
+                if order == "balanced":
+                    after = {lab: sorted({round(x, 6) for x, q in zip(t[lab], res["pred"][lab]) if q == "N"}) for lab in t}
+                    ok(after["A"] == after["B"] == [1.3] and len(res["pred"]["A"]) == 6 and res.get("order") == "balanced",
+                       f"{mode} {name} balanced: the record names each launch's predecessor (A and B after N: {after['A']} {after['B']})")
+        ok(abs(rat["forward", "fixed"] - 1.3) < 1e-9 and abs(rat["reverse", "fixed"] - 1 / 1.3) < 1e-9,
+           f"{mode}: the fake carryover reproduces E858's shape in a fixed order (B / A {rat['forward', 'fixed']:.3f} forward, "
+           f"{rat['reverse', 'fixed']:.3f} reverse)")
+        ok(abs(rat["forward", "balanced"] - 1) < 1e-9 and abs(rat["reverse", "balanced"] - 1) < 1e-9,
+           f"{mode}: balanced order, the A/A pair reads 1 in both orders ({rat['forward', 'balanced']:.3f}, {rat['reverse', 'balanced']:.3f})")
+    try:
+        hr.measure(FakeDev(), fwd, mt, at, {"n": n}, spec, host, [], 1, reps=4, warmup=1, mode="queued", order="balanced")
+        ok(False, "balanced with reps not a multiple of the arms is refused")
+    except SystemExit as e:
+        ok("multiple" in str(e), f"balanced with reps not a multiple of the arms is refused ({e})")
+
+
 def guarded(check):
     """run a check; an exception (the unchanged code has no --pre / --queued) is one FAIL line, not a crash of the whole file"""
     try:
@@ -406,7 +475,7 @@ def main():
     cold_cache_checks()
     arm_checks()
     arg_layout_checks()
-    for check in (seq_order_checks, seq_pair_checks, seq_failclosed_checks, seq_sync_checks, seq_clean_checks):
+    for check in (seq_order_checks, seq_pair_checks, seq_failclosed_checks, seq_sync_checks, seq_clean_checks, order_checks):
         guarded(check)
     if len(sys.argv) < 3:                                  # the checks below need a real program and its code objects
         print("(no PROGRAM.loom CODE_OBJECT_DIR: metadata, region and packer checks skipped)")
