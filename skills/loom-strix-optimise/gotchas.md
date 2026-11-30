@@ -17,6 +17,19 @@
 - **Two head matvecs per verify step, two owners** (Qwen3.8 kit): g_head_mv_t8_q8 is @llm_verify on the target Q6_K head;
   g_head_mv_t8_q8_p40 is @llm_dflash_propose on the drafter's q4_0 head copy (715 MB). Attribute a kernel by the command
   that launches it, not by its name.
+- **In a single-kernel HIP rig an arm's time depends on the arm launched just before it.** Decode arms read up to +6 us of 25
+  after one predecessor, so a fixed cyclic order gave a byte-identical A/A pair 1.112 forward and 0.849 reversed (HRX-like E858 /
+  E866; cause unknown: TLB, MALL residue and start state are hypotheses). Run arms with `common/hsaco_run.py --order balanced`
+  (every arm follows every arm equally often; per-predecessor medians in the JSON's `by_pred`). Balanced order does not cancel the
+  arm's slot: under it a byte-identical A/A pair still read 10-13 %, and the stored per-launch data tie that to the slot (each slot
+  loads its own copy of the code object), not the code: identical arms swapped times when their slots swapped (HRX-like E875 / E878;
+  cause per slot unknown). Give every arm every slot across passes (cyclic shifts of the arm list) and read an A/A pair as a slot
+  floor.
+- **Profiling serializes every dispatch**: with dispatch-events profiling on, the PM4 command buffer puts a compute flush and a
+  timestamp before and after each dispatch (hrx-system v0.3.0 runtime/src/iree/hal/driver/amd/gpu/queue/pm4/command_buffer.c:1043-1057;
+  v0.2.0 :913-942), so no two profiled dispatches overlap. '0 of 158k dispatches overlapped' measured the profiler, not
+  command.concurrent (HRX-like E882 -> E887). Judge concurrency unprofiled: a seeded served bench, or loom-benchmark --compare
+  with an A/A pair beside it (its pair form had a ~5 % A/A floor, E873).
 
 ## Kernels and the SDK
 - **Loom places a pending load's consumer at its earliest legal point**; source order is not kept (E110). Keep a consumer
@@ -52,6 +65,11 @@
 - **No build or second server beside a profile** (GEMMs 123 -> 131 s). common/build.sh refuses during one.
 - **loom-serve needs unlimited memlock**; elastic backing needs power-of-two pages (E73/E74).
 - **Restore the production server on every exit path** (trap; LSK_RESTORE_HOOK); a manual run once left it down ~20 min.
+- **A dry run that stubs a stage cannot catch that stage's defect.** A kernel-test generator raised NameError on its first real
+  run after six dry passes that stubbed it (HRX-like E886); benchmark stubs wrote .hsaco files the real tool never writes (its
+  bundles held only assembly listings), so the kernel-identity check passed every dry run and read nothing on every real one (E861 /
+  E873). Before a step is queued, run each stubbed stage for real on the CPU (generation, compile, load) or on a stored real output,
+  and have the dry run name the stages it stubbed.
 
 - Timing inside a kernel on gfx11: read the shader cycle counter (`s_getreg_b32` of HW_REG_SHADER_CYCLES, id 29, 20 bits, wrap-aware
   deltas) from a `low.func` asm helper, fenced with `scf.schedule.fence`. The realtime clock (`s_sendmsg_rtn_b64` message 131)
