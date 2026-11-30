@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """GEMM256_KT=32 must generate, gfx12 twins included (HRX-like E407: the twin's final check refused any `vector<16xf16>,
 vector<16xf16>` text, so the K-tile-32 kernel's 16-value activation prefetch pairs failed every KT=32 build; autotune found it,
-E406). Also: KT=64 output is unchanged by the narrowed check, and GEMM256_FLATADDR with KT=32 refuses by name."""
+E406). Also: KT=64 output is unchanged by the narrowed check."""
 import os, subprocess, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -19,15 +19,7 @@ def main():
     r64 = gen({"GEMM256_KT": "64"}); rd = gen({})
     ok = r64.returncode == 0 and r64.stdout == rd.stdout and "view<72x" in r64.stdout
     print(("ok  " if ok else "FAIL") + "  KT=64 equals the default and keeps its 72-wide twin views"); fails += not ok
-    sys.path.insert(0, HERE)
-    os.environ["GEMM256_KT"] = "32"
-    import gemm_flataddr
-    try:
-        gemm_flataddr.flataddr("kernel text"); ok = False
-    except SystemExit as e:
-        ok = "GEMM256_KT=64 only" in str(e)
-    print(("ok  " if ok else "FAIL") + "  FLATADDR with KT=32 refuses by name"); fails += not ok
-    print(f"{3 - fails}/3 passed"); return 1 if fails else 0
+    print(f"{2 - fails}/2 passed"); return 1 if fails else 0
 
 
 if __name__ == "__main__":

@@ -6,9 +6,8 @@ and silently skips new shapes), so each structural guard below is one way a late
 a barrier or a store pulled into the skipped region (a wave that skips would miss a workgroup barrier: a hang, or an output row not
 written), an MMA left outside the region (half the work skipped), a region value read after the region (undefined on the skip path),
 or a new m256 kernel name that is neither rewritten nor skipped.
-Fixture: fixtures/gemm_f16o_m256.loom (F16O11's served swiglu kernel and its gfx12 twin) as generated: GEMM256_FLATADDR, which
-gen_llm applies first, leaves this kernel alone since HRX-like E744 (gemm_flataddr.SKIP); the flat-lane x prefetch form is covered by
-the _qgs fixture below (store_m256 and _qgs, both rewritten). With a program path (a built package's program/llm.loom): checks every served gfx11 f16 m256 GEMM there
+Fixture: fixtures/gemm_f16o_m256.loom (F16O11's served swiglu kernel and its gfx12 twin) as generated (by-row x prefetch). The flat-lane x prefetch
+form (GEMM256_FLATADDR's, a pass retired on Loom 0.3.0, builtin-adopt-1130) is still accepted and covered by the _qgs fixture below (store_m256 and _qgs, both rewritten). With a program path (a built package's program/llm.loom): checks every served gfx11 f16 m256 GEMM there
 holds the wave skip."""
 import os, re, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -30,7 +29,7 @@ def refuses(fn, needle):
 
 
 def main():
-    import gemm_flataddr, gemm_wave_skip
+    import gemm_wave_skip
     fails, n = 0, 0
     def case(desc, ok):
         nonlocal fails, n

@@ -8,12 +8,13 @@ the same kernels as the folded recipe.
 usage: python3 test_retired.py   (exit 1 on a failure)"""
 import json, os, re, shlex, subprocess, sys, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
-# the live package's switches before the fold (pkg-e480.cmd; FLASH2_KV8_KVSEL=0 from pkg-d29r.cmd): every folded name at its folded
+# the live package's switches before the fold (pkg-e480.cmd; FLASH2_KV8_KVSEL=0 from pkg-d29r.cmd; GEMM256_FLATADDR=1 left out:
+# its code is deleted, so the old value is refused, case below): every folded name at its folded
 # value, with its parent
 OLD = shlex.split("PREFILL_F16_SCRATCH=1 ATTN_L17_VS=1 FLASH2_PF11=1 FLASH2_PF11_SPLIT=1 FLASH2_PF11_NOIF=1 FLASH2_PF11_CARRY=1 "
                   "FLASH2_KVH11=1 KV8=1 KV8_LAYOUT=2 GDN_FOLD=1 FLASH2_VS_KVH=1 FLASH2_KV8_KCARRY=1 FLASH2_KV8_VLATE=2 "
                   "FLASH2_SPLITK_ANY=1 DFL_SPLIT_W=1 PF16_PAD=64 GDN_AB_R=1 DRAFT_MM_FROM=17 F16O11=1 EPI_FUSE=1 FLASH2_HEADPACK=1 "
-                  "GEMM256_FLATADDR=1 F16O_O=1 FLASH2_SX11=1 KV8_SPLIT_VZERO=1 FLASH2_SXH=1 FLASH2_SMX=1 FLASH2_KV8_KVSEL=0")
+                  "F16O_O=1 FLASH2_SX11=1 KV8_SPLIT_VZERO=1 FLASH2_SXH=1 FLASH2_SMX=1 FLASH2_KV8_KVSEL=0")
 OLD = dict(kv.split("=", 1) for kv in OLD)
 GEOM = {"kv_heads": 4, "heads": 24, "head_dim": 256, "layers": 64}
 
@@ -66,6 +67,7 @@ def main():
                                   ({"FLASH2_SXH": "1"}, "FLASH2_SXH", "a folded child without its parent FLASH2_SX11"),
                                   ({"KV8": "1", "KV8_SPLIT_VZERO": "0"}, "KV8_SPLIT_VZERO", "the KV8 guard switched off"),
                                   ({"IQ4_Q8": ""}, "IQ4_Q8", "a folded default-on switch set empty (its old off spelling)"),
+                                  ({"GEMM256_FLATADDR": "1"}, "GEMM256_FLATADDR", "the flat-address GEMM pass asked for (deleted on Loom 0.3.0)"),
                                   ({"KV8": "1", "FLASH2_PF11": "1", "FLASH2_KV8_KVSEL": "1"}, "FLASH2_KV8_KVSEL",
                                    "the hot-loop key selects asked back (the fact folds them, E856)")):
                 rc, err, _ = run(script, sw, tmp, cfg)
