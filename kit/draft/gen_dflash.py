@@ -554,7 +554,6 @@ def kernels(g):
     DSP = 2 * F["layers"]
     if KV8:
         assert 2 * F["layers"] * KVH * SPW * 4 <= POSB, "KV8 drafter: the scale record does not fit one slot"
-    assert not sampling.REJECT or POSB >= 128, "DRAFT_REJECT: q (16 ids + 16 f32) must fit one drafter K slot (g_dfl_chain stash)"
     W = F["window"] or 0
     MR = g["MROPE"]
     T = [embed_kernel(g)] if own_embed(g) else []
@@ -1326,17 +1325,14 @@ def chain_couple(K):
     (sampling.draw over softmax(score / T) cut by the span's top-k (at most 16) and top-p) at the position the verifier draws
     that token: the block's position P + j + 1, with the span's seed. quantile: the target's u(seed, position); gumbel: the
     keyed noise per (seed, position, token). Greedy blocks keep the argmax chain (%chosen). DRAFT_REJECT also stores the cut
-    distribution q (16 ids, 16 probabilities) for the verifier at (row, P + j + 1) in the drafter's first K plane: a slot past the
-    committed frontier, which warm overwrites before any context read (g_dfl_warm writes committed positions only; the
-    context loops read positions below the block)."""
+    distribution q (16 ids, 16 probabilities) for the verifier at the draft's verifier input slot (the block's slot + j + 1, where
+    g_dfl_publish puts the draft id) in the q stash: the committed allocation both commands bind (sampling.STASH_*; kit/stash_bind.py
+    checks the binding at build time, HRX-like E872: pkg-d29r wrote it into the drafter cache and the verifier read the target arena)."""
     if not sampling.CHAIN:
         return {"args_i": "", "args_b": "", "assume": "", "alloca": "", "pre": "", "step": "", "pick": "%chosen"}
     assert K == 16
     st = sampling.REJECT
-    out = {"args_i": ", %context_arg: index, %pool_arg: index" if st else "", "args_b": ", %origins: buffer, %arena: buffer" if st else "",
-           "assume": ("\n  %context = index.assume %context_arg [range(%context_arg, 16, 262144)] : index"
-                      "\n  %pool = index.assume %pool_arg [range(%pool_arg, 16, 2147483584)] : index" if st else ""),
-           "pick": "%pick"}
+    out = {"args_i": "", "args_b": ", %slots: buffer, %stash: buffer" if st else "", "assume": "", "pick": "%pick"}
     out["alloca"] = f"""  // {sampling.CHAIN} draw (DRAFT_COUPLE / DRAFT_REJECT): candidates staged (cs) and sorted (dsv / dsi) per position
   %cs_bytes = index.constant {16 * K} : offset
   %cs = buffer.alloca<workgroup> align(16) %cs_bytes : buffer
@@ -1368,9 +1364,8 @@ def chain_couple(K):
     %k_bound = scalar.assume %k32 [range(%k32, 1, {K})] : i32
     %k = index.cast %k_bound : i32 to index
     %part0 = index.cmp eq, %part, %c0 : index
-""" + ("""    %st_row32 = view.load %recs[%block, 3] : view<[%blocks]x9xi32> -> i32
-    %st_row_b = scalar.assume %st_row32 [range(%st_row32, 0, 2147483646)] : i32
-    %st_row = index.cast %st_row_b : i32 to index
+""" + ("""    %st_slots = buffer.view %slots[%zero] : buffer -> view<[%blocks]xi32>
+    %st_slot32 = view.load %st_slots[%block] : view<[%blocks]xi32> -> i32
 """ if st else "")
     pos = """      %j32 = index.cast %j : index to i32
       %one_i32 = scalar.constant 1 : i32
@@ -1405,19 +1400,20 @@ def chain_couple(K):
 """ + sampling.draw(sampling.CHAIN, p="dq_", vals="%dsv", ids="%dsi", n=K, done0="%false", position=pos, indent=6) + """      %pick = scf.select %greedy, %chosen, %dq_sampled : i32
 """
     if st:
-        step += f"""      // DRAFT_REJECT: q (the cut distribution the draft was drawn from) for the verifier, at (row, P + j + 1)
+        step += f"""      // DRAFT_REJECT: q (the cut distribution the draft was drawn from) for the verifier, at its input slot (slot + j + 1)
       %st_true = scalar.constant true : i1
       %st_sampled = scalar.xori %greedy, %st_true : i1
       %st_go = scalar.andi %leader, %st_sampled : i1
       scf.if %st_go {{
-        %st_pos_b = scalar.assume %dq_position [range(%dq_position, 0, 262143)] : i32
-        %st_pos = index.cast %st_pos_b : i32 to index
-        %st_c15 = index.constant 15 : index
-        %st_padded = index.add %context, %st_c15 : index
-        %st_pages = index.div %st_padded, %ck16 : index
-        %st_off = func.call @g_dfl_kv_offset(%origins, %st_row, %st_pos, %st_pages, %c0, %pool) : (buffer, index, index, index, index, index) -> (offset)
-        %st_qi = buffer.view %arena[%st_off] : buffer -> view<32xi32>
-        %st_qf = buffer.view %arena[%st_off] : buffer -> view<32xf32>
+        %st_s32 = scalar.addi %st_slot32, %dq_jp : i32
+        %st_s_b = scalar.assume %st_s32 [range(%st_s32, 0, 8191)] : i32
+        %st_s = index.cast %st_s_b : i32 to index
+        %st_origin = index.constant {sampling.STASH_ORIGIN} : offset
+        %st_sbytes = index.constant {sampling.STASH_SLOT} : offset
+        %st_rel = index.scale %st_s, %st_sbytes : index, offset -> offset
+        %st_off = index.add %st_origin, %st_rel : offset
+        %st_qi = buffer.view %stash[%st_off] : buffer -> view<32xi32>
+        %st_qf = buffer.view %stash[%st_off] : buffer -> view<32xf32>
         %st_acc_e, %st_done_e = scf.for %st_r = [%c0 to %ck16 step %c1](%st_acc = %zero_f : f32, %st_done = %false : i1) -> (f32, i1) {{
           %st_rr = index.assume %st_r [range(%st_r, 0, {K - 1})] : index
           %st_rr16 = index.add %st_rr, %ck16 : index
@@ -1854,7 +1850,7 @@ command.def public @llm_dflash_warm() launch(%w_enc: buffer, %w_ctx: buffer, %fe
     P = [f"""
 // DFlash proposals: the drafter runs [anchor, <mask> x {BS - 1}] blocks for the PROPOSE spans and publishes
 // draft_depth tokens per block into the verifier's input slots.
-command.def public @llm_dflash_propose() launch(%w_embed: buffer, {head_root}%w_draft: buffer, %w_ctx: buffer{phead_root}, %epoch: buffer, %target_tokens: buffer, %origins: buffer, %arena: buffer) {{
+command.def public @llm_dflash_propose() launch(%w_embed: buffer, {head_root}%w_draft: buffer, %w_ctx: buffer{phead_root}, %epoch: buffer, %target_tokens: buffer, %origins: buffer, %arena: buffer{", %committed: buffer" if sampling.REJECT else ""}) {{
 {common}{context_params(g)}  %epoch_spans = config.get @llm.epoch_spans : index
   %epoch_tokens = config.get @llm.epoch_tokens : index
   %width = config.get @llm.width : index
@@ -1957,7 +1953,7 @@ command.def public @llm_dflash_propose() launch(%w_embed: buffer, {head_root}%w_
   %w_pred = {_w("%w_draft", "selector_predecessor.weight", g)}
   %w_succ = {_w("%w_draft", "selector_successor.weight", g)}
   kernel.launch @g_dfl_topk[%row_cap](%row_cap, %rows_meta, %partials, %logits, %cand_ids, %cand_scores) : [index](index, buffer, buffer, buffer, buffer, buffer)
-{scaled("h", "%nH")}{L("selector_hidden.weight", "h", "%w_sel", "sh", "%nH", "%nSR", H)}  kernel.launch @g_dfl_chain[%spans](%spans, %depth, %t, %bsz{", %context, %pool" if sampling.REJECT else ""}, %metadata, %tokens, %cand_ids, %cand_scores, %sh, %w_pred, %w_succ, %proposals{", %origins, %arena" if sampling.REJECT else ""}) : [index](index, index, index, index{", index, index" if sampling.REJECT else ""}, buffer, buffer, buffer, buffer, buffer, view<{dsize("selector_predecessor.weight")}xi8>, view<{dsize("selector_successor.weight")}xi8>, buffer{", buffer, buffer" if sampling.REJECT else ""})
+{scaled("h", "%nH")}{L("selector_hidden.weight", "h", "%w_sel", "sh", "%nH", "%nSR", H)}  kernel.launch @g_dfl_chain[%spans](%spans, %depth, %t, %bsz, %metadata, %tokens, %cand_ids, %cand_scores, %sh, %w_pred, %w_succ, %proposals{", %slots, %committed" if sampling.REJECT else ""}) : [index](index, index, index, index, buffer, buffer, buffer, buffer, buffer, view<{dsize("selector_predecessor.weight")}xi8>, view<{dsize("selector_successor.weight")}xi8>, buffer{", buffer, buffer" if sampling.REJECT else ""})
 """)
     else:
         P.append("  kernel.launch @g_head_select[%row_cap](%row_cap, %rows_meta, %partials, %logits, %proposals) : [index](index, buffer, buffer, buffer, buffer)\n")

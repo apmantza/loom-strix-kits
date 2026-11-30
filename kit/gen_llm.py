@@ -4185,19 +4185,17 @@ kernel.def export("g_head_select") @g_head_select(%spans: index) {{
 
 def head_rs():
     """g_head_select_rs (DRAFT_REJECT, @llm_verify only): g_head_select with the rejection-sampling block (sampling.reject_lines)
-    after its quantile draw. Extra launch arguments: the epoch's span capacity, token capacity, context and pool, the epoch packet
-    (span flags / lengths: which rows verify a drafted position), the verifier's input ids (the drafts), the page maps and the
-    arena (the drafter's stash of q). Every row that is not a drafted position returns the plain draw."""
+    after its quantile draw. Extra launch arguments: the epoch's span count and token count, the epoch packet (span flags /
+    lengths: which rows verify a drafted position), the verifier's input ids (the drafts) and the q stash (the committed
+    allocation, which @llm_dflash_propose's chain also binds: sampling.STASH_*). Every row that is not a drafted position returns
+    the plain draw."""
     t = head()
     subs = [('kernel.def export("g_head_select") @g_head_select(', 'kernel.def export("g_head_select_rs") @g_head_select_rs('),
             ("} launch(%spans_arg: index, %metadata: buffer, %partials: buffer, %logits: buffer, %outputs: buffer) {",
-             "} launch(%spans_arg: index, %ep_spans_arg: index, %ep_tokens_arg: index, %ep_context_arg: index, %ep_pool_arg: index, "
-             "%metadata: buffer, %partials: buffer, %logits: buffer, %outputs: buffer, %epoch: buffer, %ids: buffer, %origins: buffer, "
-             "%arena: buffer) {\n"
+             "} launch(%spans_arg: index, %ep_spans_arg: index, %ep_tokens_arg: index, "
+             "%metadata: buffer, %partials: buffer, %logits: buffer, %outputs: buffer, %epoch: buffer, %ids: buffer, %stash: buffer) {\n"
              "  %ep_spans = index.assume %ep_spans_arg [range(%ep_spans_arg, 1, 8192)] : index\n"
-             "  %ep_tokens = index.assume %ep_tokens_arg [range(%ep_tokens_arg, 1, 8192)] : index\n"
-             "  %ep_context = index.assume %ep_context_arg [range(%ep_context_arg, 16, 262144)] : index\n"
-             "  %ep_pool = index.assume %ep_pool_arg [range(%ep_pool_arg, 16, 2147483584)] : index"),
+             "  %ep_tokens = index.assume %ep_tokens_arg [range(%ep_tokens_arg, 1, 8192)] : index"),
             ("        %sampled = scf.select %unset_final, %fallback, %picked : i32\n        scf.yield %sampled : i32\n",
              "        %sampled = scf.select %unset_final, %fallback, %picked : i32\n" + sampling.reject_lines() + "        scf.yield %rs_out : i32\n")]
     for a, b in subs:   # a text rewrite is a contract: every site converted once, or the build stops (rules section 4)

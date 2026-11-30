@@ -36,7 +36,8 @@ def _meta(recs, eos=-5):
     return np.array([len(recs), eos, 0, 0] + [w for r in recs for w in r], np.int32)
 
 
-def _head(c, tag, recs, logits, CH, kern="g_head_select", extra_args=(), extra_ty=()):
+def _head(c, tag, recs, logits, CH, kern="g_head_select", extra_args=(), extra_ty=(), nidx=4):
+    """launch KERN over recs; EXTRA_ARGS / EXTRA_TY: NIDX index arguments (after the row count), then buffers (after the outputs)."""
     n = len(recs)
     m = c.inp(f"meta{tag}", _meta(recs))
     lg = c.inp(f"logits{tag}", logits)
@@ -46,8 +47,8 @@ def _head(c, tag, recs, logits, CH, kern="g_head_select", extra_args=(), extra_t
     c.inp(f"part{tag}", part.reshape(-1))
     c.lines.append(f"  %out{tag} = check.generate.fill value({SENT}) : tensor<{n}xi32>")
     c.lines.append(f"  %n{tag} = check.literal value({n}) : index")
-    args = [f"%n{tag}"] + list(extra_args[:4]) + [m[0], f"%part{tag}", lg[0], f"%out{tag}"] + list(extra_args[4:])
-    tys = ["index"] + list(extra_ty[:4]) + [m[1], f"tensor<{n * CH * 2}xi32>", lg[1], f"tensor<{n}xi32>"] + list(extra_ty[4:])
+    args = [f"%n{tag}"] + list(extra_args[:nidx]) + [m[0], f"%part{tag}", lg[0], f"%out{tag}"] + list(extra_args[nidx:])
+    tys = ["index"] + list(extra_ty[:nidx]) + [m[1], f"tensor<{n * CH * 2}xi32>", lg[1], f"tensor<{n}xi32>"] + list(extra_ty[nidx:])
     c.lines.append(f"  kernel.launch @{kern}[%n{tag}]({', '.join(args)}) : [index]({', '.join(tys)})")
     return f"%out{tag}", f"tensor<{n}xi32>"
 
@@ -77,11 +78,12 @@ def _chain(c, lib, nb, depth, blocks, ids, scores, stash=None):
     c.lines.append(f"  %ws = check.generate.fill value(0) : tensor<{ds}xi8>")
     c.lines.append(f"  %cout = check.generate.fill value({SENT}) : tensor<{nb * depth}xi32>")
     lits = [c.lit("nb", nb)[0], c.lit("dep", depth)[0], c.lit("tk", T)[0], c.lit("bs", bs)[0]]
-    args = lits + ([stash["ctx"][0], stash["pool"][0]] if stash else []) + [a_d[0], a_i[0], a_c[0], a_s[0], "%hid", "%wp", "%ws", "%cout"] \
-        + ([stash["origins"][0], stash["arena"][0]] if stash else [])
-    tys = ["index"] * 4 + (["index", "index"] if stash else []) + [a_d[1], a_i[1], a_c[1], a_s[1], f"tensor<{T * rank}xf32>",
-                                                                   f"tensor<{dp}xi8>", f"tensor<{ds}xi8>", f"tensor<{nb * depth}xi32>"] \
-        + ([stash["origins"][1], stash["arena"][1]] if stash else [])
+    slot = bool(stash) and "slots" in stash   # the fixed chain: per-block verifier slots + the committed q stash
+    idx = [] if not stash or slot else [stash["ctx"], stash["pool"]]
+    bufs = [] if not stash else ([stash["slots"], stash["stash"]] if slot else [stash["origins"], stash["arena"]])
+    args = lits + [x[0] for x in idx] + [a_d[0], a_i[0], a_c[0], a_s[0], "%hid", "%wp", "%ws", "%cout"] + [x[0] for x in bufs]
+    tys = ["index"] * 4 + [x[1] for x in idx] + [a_d[1], a_i[1], a_c[1], a_s[1], f"tensor<{T * rank}xf32>",
+                                                 f"tensor<{dp}xi8>", f"tensor<{ds}xi8>", f"tensor<{nb * depth}xi32>"] + [x[1] for x in bufs]
     c.lines.append(f"  kernel.launch @g_dfl_chain[%nb]({', '.join(args)}) : [index]({', '.join(tys)})")
     return "%cout", f"tensor<{nb * depth}xi32>"
 
@@ -110,6 +112,39 @@ def _stash(c, lib, rows, pages, fill=None):
             "ctx": c.lit("ctx", pages * 16), "pool": c.lit("pool", pool)}
 
 
+def _slot_form(lib):
+    """True when the package's DRAFT_REJECT kernels use the slot-form q stash (sampling.STASH_*: %stash at the draft's input slot);
+    False for pkg-d29r's page-mapped form (%origins / %arena at (row, position))."""
+    return "%stash: buffer" in (_def(lib, "g_head_select_rs") or _def(lib, "g_dfl_chain") or "")
+
+
+def _qstash(c, tokens, fill=None, nb=0, bs=0):
+    """the slot-form q stash for TOKENS input slots (exactly as storage sizes it); FILL: {slot: (ids16, q16)}; NB / BS: also the
+    chain's per-block slots (block b at b * BS)."""
+    import sampling
+    arena = np.zeros(sampling.STASH_ORIGIN + tokens * sampling.STASH_SLOT, np.uint8)
+    for s, (ids, q) in (fill or {}).items():
+        off = sampling.STASH_ORIGIN + s * sampling.STASH_SLOT
+        arena[off:off + 64].view(np.int32)[:] = ids
+        arena[off + 64:off + 128].view(f32)[:] = q
+    out = {"stash": c.inp("stash", arena.view(np.int8))}
+    if nb:
+        out["slots"] = c.inp("slots", np.arange(nb, dtype=np.int32) * bs)
+    return out
+
+
+def _rs_extra(c, ep, ids, st):
+    """g_head_select_rs's extra (args, types, index count) for the epoch packet EP, input ids IDS and stash ST (either form)."""
+    epoch, idsv = c.inp("epoch", _meta(ep)), c.inp("ids", np.array(ids, np.int32))
+    if "stash" in st:
+        lits = [c.lit("eps", len(ep)), c.lit("ept", len(ids))]
+        bufs = [epoch, idsv, st["stash"]]
+    else:
+        lits = [c.lit("eps", len(ep)), c.lit("ept", len(ids)), st["ctx"], st["pool"]]
+        bufs = [epoch, idsv, st["origins"], st["arena"]]
+    return [x[0] for x in lits + bufs], [x[1] for x in lits + bufs], len(lits)
+
+
 def _negtwin(case, a, b):
     """CASE with its input file A replaced by B, named <case>_negcontrol (must FAIL: ktest_verdict exit 3 if it passes)."""
     import ktest_spec
@@ -127,7 +162,7 @@ def couple_cases(lib, save, rng, cfg):
     chain = _def(lib, "g_dfl_chain")
     if not chain or "%dq_sampled" not in chain:
         return out
-    stash_needed = "%context_arg" in chain
+    stash_needed = "%context_arg" in chain or "%stash: buffer" in chain
     depth, nb = 7, 12
     settings = [(1.0, 0.95, 20), (1.0, 1.0, 0), (0.7, 0.5, 8), (1.3, 0.95, 16)]
     blocks, ids, scores, recs, rows, recs_bad = [], [], [], [], [], []
@@ -144,7 +179,7 @@ def couple_cases(lib, save, rng, cfg):
             recs.append(_rec(1, P + j, temp, 0, 0, top_p, 1, top_k, seed))
     for kind in ("couple_chain", "couple_chain_greedy"):
         c = _Case(kind, save)
-        st = _stash(c, lib, 1, 260) if stash_needed else None   # positions up to 4,056 + 8
+        st = (_qstash(c, nb * (depth + 1), nb=nb, bs=depth + 1) if _slot_form(lib) else _stash(c, lib, 1, 260)) if stash_needed else None   # positions up to 4,056 + 8
         if kind == "couple_chain":
             exp_v = _head(c, "", recs, np.array(rows), CH)
             bl = blocks
@@ -230,17 +265,15 @@ def reject_cases(lib, save, rng, cfg):
             lgs.append((rng.standard_normal(CH * 128) * 2.0).astype(f32))
     lg = np.array(lgs); lg[:, V:] = -3.0e38
     c = _Case("reject_plain_rows", save)
-    st = _stash(c, lib, 4, 4)
-    epoch, idsv = c.inp("epoch", _meta(ep)), c.inp("ids", np.array(ids, np.int32))
-    lits = [c.lit("eps", len(ep)), c.lit("ept", len(ids)), st["ctx"], st["pool"]]
+    st = _qstash(c, len(ids)) if _slot_form(lib) else _stash(c, lib, 4, 4)
+    xa, xt, ni = _rs_extra(c, ep, ids, st)
     a = _head(c, "h", rows_r, lg, CH)
-    b = _head(c, "r", rows_r, lg, CH, "g_head_select_rs", [x[0] for x in lits] + [epoch[0], idsv[0], st["origins"][0], st["arena"][0]],
-              [x[1] for x in lits] + [epoch[1], idsv[1], st["origins"][1], st["arena"][1]])
+    b = _head(c, "r", rows_r, lg, CH, "g_head_select_rs", xa, xt, ni)
     c.checks.append(f"  check.expect.equal actual({b[0]}) expected({a[0]}) : {a[1]}")
     out.append(c.text())
     # (2) width-2 speculative spans: span A has p = q on 10 tokens (a draft among them is accepted); span B's draft has p = 0 and its
     # q has no mass on p's single token T (rejected: the residual is p, so T). Bonus rows hold one token (deterministic).
-    ep, rows_r, ids, lgs, fill, expect, wrong = [], [], [], [], {}, [], []
+    ep, rows_r, ids, lgs, fill, sfill, expect, wrong = [], [], [], [], {}, {}, [], []
     for s in range(6):
         P, accept = 60 + 3 * s, s % 2 == 0
         if accept:
@@ -262,14 +295,13 @@ def reject_cases(lib, save, rng, cfg):
         rows_r += [_rec(1, P, 1.0, s % 4, cur, 1.0, 1, 20, 700 + s), _rec(2, P, 1.0, s % 4, cur, 1.0, 1, 20, 700 + s)]
         lgs += [lg0, _row(CH, V, np.array([B]), np.array([1.0], f32))]
         fill[(s % 4, P + 1)] = (q_ids, q)
+        sfill[cur + 1] = (q_ids, q)   # the slot form: the draft's input slot
         expect += [d if accept else T, B]
         wrong += [d, B]
     c = _Case("reject_accept", save)
-    st = _stash(c, lib, 4, 8, fill)
-    epoch, idsv = c.inp("epoch", _meta(ep)), c.inp("ids", np.array(ids, np.int32))
-    lits = [c.lit("eps", len(ep)), c.lit("ept", len(ids)), st["ctx"], st["pool"]]
-    b = _head(c, "r", rows_r, np.array(lgs), CH, "g_head_select_rs", [x[0] for x in lits] + [epoch[0], idsv[0], st["origins"][0], st["arena"][0]],
-              [x[1] for x in lits] + [epoch[1], idsv[1], st["origins"][1], st["arena"][1]])
+    st = _qstash(c, len(ids), sfill) if _slot_form(lib) else _stash(c, lib, 4, 8, fill)
+    xa, xt, ni = _rs_extra(c, ep, ids, st)
+    b = _head(c, "r", rows_r, np.array(lgs), CH, "g_head_select_rs", xa, xt, ni)
     e = c.inp("expect", np.array(expect, np.int32))
     c.checks.append(f"  check.expect.equal actual({b[0]}) expected({e[0]}) : {b[1]}")
     t = c.text()
@@ -302,6 +334,13 @@ def reject_frontier_case(lib, save, rng, cfg):
         lgs.append((rng.standard_normal(CH * 128) * 2.0).astype(f32))
     lg = np.array(lgs); lg[:, V:] = -3.0e38
     c = _Case("reject_frontier", save)
+    if _slot_form(lib):   # the fixed verifier reads no page map; its stash holds exactly the epoch's input slots, so the last row's
+        st = _qstash(c, len(ids))   # cursor + length (one past) leaves the buffer: red under --sanitizer=access only
+        xa, xt, ni = _rs_extra(c, ep, ids, st)
+        a = _head(c, "h", rows_r, lg, CH)
+        b = _head(c, "r", rows_r, lg, CH, "g_head_select_rs", xa, xt, ni)
+        c.checks.append(f"  check.expect.equal actual({b[0]}) expected({a[0]}) : {a[1]}")
+        return c.text()
     P_bytes = _posb(lib)
     pool = rows * pages * 16
     orig = np.zeros(rows * 40 + 64 + rows * pages * 4, np.uint8)
@@ -315,11 +354,9 @@ def reject_frontier_case(lib, save, rng, cfg):
         orig[base + r * pages * 4: base + (r + 1) * pages * 4].view(np.int32)[:] = m
     st = {"origins": c.inp("origins", orig.view(np.int8)), "arena": c.inp("arena", np.zeros(pool * P_bytes * 2, np.int8)),
           "ctx": c.lit("ctx", pages * 16), "pool": c.lit("pool", pool)}
-    epoch, idsv = c.inp("epoch", _meta(ep)), c.inp("ids", np.array(ids, np.int32))
-    lits = [c.lit("eps", len(ep)), c.lit("ept", len(ids)), st["ctx"], st["pool"]]
+    xa, xt, ni = _rs_extra(c, ep, ids, st)
     a = _head(c, "h", rows_r, lg, CH)
-    b = _head(c, "r", rows_r, lg, CH, "g_head_select_rs", [x[0] for x in lits] + [epoch[0], idsv[0], st["origins"][0], st["arena"][0]],
-              [x[1] for x in lits] + [epoch[1], idsv[1], st["origins"][1], st["arena"][1]])
+    b = _head(c, "r", rows_r, lg, CH, "g_head_select_rs", xa, xt, ni)
     c.checks.append(f"  check.expect.equal actual({b[0]}) expected({a[0]}) : {a[1]}")
     return c.text()
 

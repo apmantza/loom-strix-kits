@@ -989,6 +989,12 @@ for dev, n in chunks.items():
 # Dual-target (RDNA3 + RDNA4) programs: every program file that has a `K_rdna4` twin kernel selects it per device
 # (dual_target.py; LOOM_RDNA4=0 turns it off, and files without twins are left as they are).
 dual_target.apply_dir(os.path.join(pkg, "program"))
+if DRAFT and build_draft.q_stash(DRAFT):   # DRAFT_REJECT: the q writer (propose) and reader (verify) bind one allocation (E872)
+    import stash_bind  # noqa: E402
+    _ok, _msg = stash_bind.check(os.path.join(pkg, "program"), build_draft.sampling.STASH["writer"], build_draft.sampling.STASH["reader"])
+    print(_msg)
+    if not _ok:
+        sys.exit("build.py: " + _msg)
 json.dump(card, open(os.path.join(pkg, "model.json"), "w"), indent=1)
 # The benchmark scripts read the chat format and model id from here.
 bench = {k: v for k, v in cfg.items() if k != "tensors"}

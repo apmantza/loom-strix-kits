@@ -1019,9 +1019,9 @@ def verify_program(program, g):
         replays.append((spec, layers))
     head_name, hsize = g["head_name"], g["head_size"]
     import sampling   # kit/sampling.py (the token draw): DRAFT_REJECT verifies drafted rows by rejection sampling
-    HEAD_VERIFY = ("  kernel.launch @g_head_select_rs[%rows](%rows, %spans, %t, %context, %pool, %rows_meta, %vpartials, %vlogits, %predictions, "
-                   "%metadata, %tokens, %origins, %arena) : [index](index, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer, "
-                   "buffer, buffer)" if sampling.REJECT else
+    HEAD_VERIFY = ("  kernel.launch @g_head_select_rs[%rows](%rows, %spans, %t, %rows_meta, %vpartials, %vlogits, %predictions, "
+                   "%metadata, %tokens, %committed) : [index](index, index, index, buffer, buffer, buffer, buffer, buffer, buffer, "
+                   "buffer)" if sampling.REJECT else
                    "  kernel.launch @g_head_select[%rows](%rows, %rows_meta, %vpartials, %vlogits, %predictions) : [index](index, buffer, buffer, buffer, buffer)")
     tail = f"""  %head = command.parameter %weights, "{head_name}" : view<{hsize}xi8>
   %width = config.get @llm.width : index

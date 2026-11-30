@@ -239,13 +239,28 @@ def head_draw():
     return draw("gumbel" if COUPLE == "gumbel" else "quantile")
 
 
+# DRAFT_REJECT's q stash (HRX-like E872 / reject-fix-1130): the chain (@llm_dflash_propose) writes, per drafted verifier input slot s
+# (the span's cursor + 1 + j, where g_dfl_publish puts the draft id), 16 ids + 16 f32 probabilities at STASH_ORIGIN + s * STASH_SLOT
+# of the committed allocation (storage slot 7); g_head_select_rs (@llm_verify) reads them there in the same epoch. Both commands
+# bind that allocation: verify already did (g_spec_accept's packet), propose gains it as its fifth buffer (execute_5). The packet
+# uses [0, 16 + 40 * spans) with spans <= 8192 (llm.epoch_spans' range), so the stash starts past its largest extent, 256-aligned;
+# storage sizes the allocation to STASH_ORIGIN + epoch_tokens * STASH_SLOT. Rival rejected: binding the drafter's table and cache
+# into @llm_verify (execute_9) is not available, loom-serve 0.3.0's text service exposes runner.execute_N up to N = 7
+# (hrx-system v0.3.0 loom/src/loom/serve/service/text/control.c:115 binding_capacity = 7) and verify already binds 7.
+STASH_ORIGIN = (16 + 40 * 8192 + 255) // 256 * 256
+STASH_SLOT = 128
+# The writer and reader launches whose stash operands must resolve to one allocation (kit/stash_bind.py, run by build.py):
+# (command, kernel, kernel parameter, the control stage value that submits the command).
+STASH = {"writer": ("llm_dflash_propose", "g_dfl_chain", "%stash", "%pstage"),
+         "reader": ("llm_verify", "g_head_select_rs", "%stash", "%vstage")}
+
+
 # DRAFT_REJECT, verifier side (g_head_select_rs, after head()'s quantile draw has defined %sampled, %m, %inv_t, %kept_total,
 # %mass, %position, %length32 and the sorted candidates %cand_v / %cand_i): a head row that verifies drafted position P + j + 1
 # of a speculative span (j < width - 1) keeps the draft d with probability min(1, p(d) / q(d)), else draws from the normalised
 # residual max(0, p - q). p is this kernel's own distribution (the kept top-k / top-p prefix: what plain decode samples);
-# q is the drafter's cut distribution over its 16 candidates as the chain stored it at (row, P + j + 1) in the drafter's first
-# K plane (ids in words 0-15, probabilities in 16-31; a slot past the committed frontier, overwritten by the drafter's warm stage
-# before any context read). max(0, p - q) is 0 wherever p is, so the residual lives on p's kept candidates (<= k): nothing is
+# q is the drafter's cut distribution over its 16 candidates as the chain stored it at the draft's verifier input slot in the
+# q stash (STASH_* below; ids in words 0-15, probabilities in 16-31). max(0, p - q) is 0 wherever p is, so the residual lives on p's kept candidates (<= k): nothing is
 # truncated. Accept and residual uniforms are keyed salts -1 / -2 (independent of u(seed, position), which drew the draft).
 # Every other row (known spans, a span's last row, greedy) keeps %sampled: plain decode's draw.
 REJECT_ROWS = """        // DRAFT_REJECT: is this head row a drafted position (row j < width - 1 of a speculative span)? g_spec_rows' expansion.
@@ -289,9 +304,8 @@ REJECT_ROWS = """        // DRAFT_REJECT: is this head row a drafted position (r
         }
         // the draft d at input cursor + length (the verifier's input after this row's), its stash, q(d) and p(d)
         %rs_cursor32 = view.load %packets[%span, 4] : view<[%spans]x9xi32> -> i32
-        // a row that verifies no draft (rs_spec false) reads its own input slot and position instead: cursor + length is one past the
-        // epoch's ids on the last row, and start + length can sit on the page past the row's frontier, whose map entry the runtime does
-        // not maintain (HRX-like E871: a page fault on live under two concurrent agents). Its draw ignores both values.
+        // a row that verifies no draft (rs_spec false) reads its own input slot instead: cursor + length is one past the epoch's ids
+        // (and q stash slots) on the last row (HRX-like E871: pkg-d29r read past its frontier there). Its draw ignores the values.
         %rs_next32 = scalar.addi %rs_cursor32, %length32 : i32
         %rs_slot32 = scf.select %rs_spec, %rs_next32, %rs_cursor32 : i32
         %rs_c8 = index.constant 8 : index
@@ -304,19 +318,15 @@ REJECT_ROWS = """        // DRAFT_REJECT: is this head row a drafted position (r
         %rs_e0 = index.mul %rs_slot, %rs_stride : index
         %rs_e = index.assume %rs_e0 [range(%rs_e0, 0, 65535), lt(%rs_e0, %rs_n_ids)] : index
         %rs_draft = view.load %rs_ids[%rs_e] : view<[%rs_n_ids]xi32> -> i32
-        %rs_row32 = view.load %packets[%span, 3] : view<[%spans]x9xi32> -> i32
-        %rs_row_b = scalar.assume %rs_row32 [range(%rs_row32, 0, 2147483646)] : i32
-        %rs_row = index.cast %rs_row_b : i32 to index
-        %rs_qpos = scf.select %rs_spec, %position, %start32 : i32
-        %rs_pos_b = scalar.assume %rs_qpos [range(%rs_qpos, 0, 262143)] : i32
-        %rs_pos = index.cast %rs_pos_b : i32 to index
-        %rs_c15 = index.constant 15 : index
+        // q of the draft at its verifier slot: the stash both commands bind (@llm_dflash_propose writes it, this verify reads it:
+        // kit/stash_bind.py checks at build time that both launches resolve to the same allocation, HRX-like E872)
         %rs_c16i = index.constant 16 : index
-        %rs_padded = index.add %ep_context, %rs_c15 : index
-        %rs_pages = index.div %rs_padded, %rs_c16i : index
-        %rs_off = func.call @g_dfl_kv_offset(%origins, %rs_row, %rs_pos, %rs_pages, %c0, %ep_pool) : (buffer, index, index, index, index, index) -> (offset)
-        %rs_qi = buffer.view %arena[%rs_off] : buffer -> view<32xi32>
-        %rs_qf = buffer.view %arena[%rs_off] : buffer -> view<32xf32>
+        %rs_sorigin = index.constant STASH_ORIGIN : offset
+        %rs_sbytes = index.constant STASH_SLOT : offset
+        %rs_srel = index.scale %rs_slot, %rs_sbytes : index, offset -> offset
+        %rs_soff = index.add %rs_sorigin, %rs_srel : offset
+        %rs_qi = buffer.view %stash[%rs_soff] : buffer -> view<32xi32>
+        %rs_qf = buffer.view %stash[%rs_soff] : buffer -> view<32xf32>
         %rs_qd = scf.for %rs_o = [%c0 to %rs_c16i step %c1](%rs_qa = %zero_f : f32) -> (f32) {
           %rs_ob = index.assume %rs_o [range(%rs_o, 0, 15)] : index
           %rs_ob16 = index.add %rs_ob, %rs_c16i : index
@@ -387,6 +397,7 @@ def reject_lines(residual="max"):
     """The DRAFT_REJECT verifier block (defines %rs_out). residual='p' is a deliberately wrong residual for the statistical
     test's mutant (draw the correction from p itself instead of max(0, p - q))."""
     t = REJECT_ROWS.replace("RS_CAND", RS_CAND).replace("RS_KEEP", RS_KEEP)
+    t = t.replace("STASH_ORIGIN", str(STASH_ORIGIN)).replace("STASH_SLOT", str(STASH_SLOT))
     t = t.replace("RS_V", "        %rs_salt_v = scalar.constant -1 : i32\n" + keyed_uniform("rs_v_", "%rs_salt_v"))
     t = t.replace("RS_W", "        %rs_salt_w = scalar.constant -2 : i32\n" + keyed_uniform("rs_w_", "%rs_salt_w"))
     if residual == "p":

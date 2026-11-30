@@ -19,6 +19,10 @@ kernels are not under test: the coupling acts on the scores after them). Recurre
   sum min(p, q), and leaves every row that is not a drafted position with plain decode's draw (bit-equal);
 - reject_stash: the chain stores the distribution it drew from (ids in its sorted order, kept probabilities) where the verifier
   reads it (a stash of another position or of uncut weights makes the residual wrong: inexact in distribution).
+- reject_epoch: one epoch with the program's own bindings (kit/stash_bind.py resolves each kernel's q operand to its @epoch
+  allocation, distinct allocations are distinct arrays): the chain's q must reach the verifier (HRX-like E872: pkg-d29r wrote q into
+  the drafter cache and read the target arena, so q(d) = 0 and the verifier accepted every draft in p's kept set; served acceptance
+  0.52-0.60 against ~0.41). Accept rate sum min(p, q) and chi-square against p.
 - reject_frontier: rows that verify no draft read no page-map entry past their row's frontier and no id past the epoch's
   (HRX-like E871: pkg-d29r read the q stash at start + length on every sampled row; Loom leaves that map entry unmaintained when
   the span ends on a page boundary, and live faulted under two concurrent agents). loomsim's check_access is the bounds check.
@@ -36,6 +40,8 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import loomsim  # noqa: E402
+import sampling  # noqa: E402  the q stash layout (STASH_ORIGIN / STASH_SLOT / STASH)
+import stash_bind  # noqa: E402  resolves a kernel operand to the @epoch allocation it binds
 
 def _work():
     """the work dir holding the packages: $WORK, else WORK= in the machine env (common/env.sh's file)"""
@@ -129,8 +135,15 @@ def run_head(text, recs, logits, eos=-5, extra=None, check_access=False):
     return out
 
 
-def run_chain(text, blocks, depth, cand_ids, cand_scores, stash=None):
-    """g_dfl_chain over blocks: blocks = [(record9, anchor)], cand_* [blocks * depth][16]. Returns proposals [blocks][depth]."""
+def slot_form(text):
+    """True for the fixed q stash (a %stash buffer at the draft's input slot, sampling.STASH_*); False for pkg-d29r's page-map form
+    (%origins / %arena at (row, position))."""
+    return "%stash: buffer" in text
+
+
+def run_chain(text, blocks, depth, cand_ids, cand_scores, stash=None, slots=None):
+    """g_dfl_chain over blocks: blocks = [(record9, anchor)], cand_* [blocks * depth][16]. Returns proposals [blocks][depth].
+    STASH: the q stash buffers (new_stash / new_qstash); SLOTS: block b's verifier slot (default b * (depth + 1), the slot form)."""
     nb = len(blocks)
     bs = depth + 1
     draft = np.array([nb, -5, 0, 0] + [w for r, _ in blocks for w in r], np.int32)
@@ -144,9 +157,11 @@ def run_chain(text, blocks, depth, cand_ids, cand_scores, stash=None):
             "pred": np.zeros(16, np.int8), "succ": np.zeros(16, np.int8), "out": out}
     sc = {"blocks_arg": nb, "depth_arg": depth, "tokens_arg": tokens, "block_tokens": bs}
     funcs = ""
-    if stash is None and "%context_arg" in text:   # DRAFT_REJECT's chain stores q: give it maps and an arena
-        stash = new_stash("reject")
-    if stash is not None:
+    if slot_form(text):   # the fixed chain: q at the verifier slot of the committed stash
+        stash = new_qstash(nb * bs) if stash is None else stash
+        bufs.update(stash=stash["stash"], slots=np.asarray(slots if slots is not None else [b * bs for b in range(nb)], np.int32))
+    elif "%context_arg" in text:   # pkg-d29r's chain stores q in the page-mapped arena
+        stash = new_stash("reject") if stash is None else stash
         bufs.update(origins=stash["origins"], arena=stash["arena"])
         sc.update(context_arg=stash["context"], pool_arg=stash["pool"])
         funcs = stash["funcs"]
@@ -177,8 +192,20 @@ def new_stash(arm, rows=2, pages=8):
             "funcs": kv_funcs(arm), "pages": pages, "rows": rows}
 
 
+def new_qstash(tokens):
+    """the slot-form q stash: the committed allocation's stash region for TOKENS input slots (zero), exactly as large as storage
+    makes it (sampling.STASH_ORIGIN + tokens x STASH_SLOT), so a slot past the epoch's inputs reads outside it."""
+    return {"stash": np.zeros(sampling.STASH_ORIGIN + tokens * sampling.STASH_SLOT, np.uint8), "tokens": tokens}
+
+
+def qslot(st, slot):
+    """(ids[16] view, probs[16] view) of slot SLOT in a slot-form stash."""
+    off = sampling.STASH_ORIGIN + slot * sampling.STASH_SLOT
+    return st["stash"][off:off + 64].view(np.int32), st["stash"][off + 64:off + 128].view(f32)
+
+
 def stash_read(st, arm, row, pos):
-    """(ids[16], probs[16]) the chain stored for (row, pos)."""
+    """(ids[16], probs[16]) the chain stored for (row, pos) (page-map form)."""
     pages = st["pages"]
     phys = row * pages + pages - 1 - pos // 16
     off = (phys * 16 + pos % 16) * posb(arm)
@@ -345,7 +372,7 @@ def case_gumbel_distribution(head, n=3000, label="gumbel_distribution"):
                  f"{cut_out} past top-p, n {n}")
 
 
-def rs_setup(arm, n, temp=1.0, top_p=0.95, top_k=20, seed0=500):
+def rs_setup(arm, n, temp=1.0, top_p=0.95, top_k=20, seed0=500, slot=False):
     """n speculative spans of width 2 (row 0 verifies a draft, row 1 is the bonus row) + one known span; p: one shrunk row; q: a
     drafter distribution over 16 candidates (half inside p's kept set) stored in each span's stash; drafts d ~ q (numpy)."""
     rng = np.random.default_rng(3)
@@ -356,7 +383,7 @@ def rs_setup(arm, n, temp=1.0, top_p=0.95, top_k=20, seed0=500):
     qw = np.exp(rng.standard_normal(16) * 1.2)
     qp = (qw / qw.sum()).astype(f32)
     st = new_stash(arm, rows=5, pages=4)      # spans share 4 KV rows: every span stores the same q, so a shared slot is harmless
-    ep_recs, rows_recs, ids = [], [], []
+    ep_recs, rows_recs, ids, at = [], [], [], []
     drng = np.random.default_rng(seed0)
     for s in range(n):
         P = 30 + (s % 5)
@@ -366,13 +393,23 @@ def rs_setup(arm, n, temp=1.0, top_p=0.95, top_k=20, seed0=500):
         r = s % 4
         ep_recs.append(record(2, P, temp, r, cur, top_p, 1 | 4 | (8 << 8), top_k, seed0 + s))
         rows_recs += [record(1, P, temp, r, cur, top_p, 1, top_k, seed0 + s), record(2, P, temp, r, cur, top_p, 1, top_k, seed0 + s)]
-        sid, sq = stash_slot(st, arm, r, P + 1)
-        sid[:] = qids; sq[:] = qp
+        at.append((r, P + 1, cur + 1))
     cur = len(ids)
     ids += [11, 12, 13]
     ep_recs.append(record(3, 7, temp, 4, cur, top_p, 1, top_k, 77))            # a known span: its one row draws plainly
     rows_recs.append(record(3, 7, temp, 4, cur, top_p, 1, top_k, 77))
     epoch = np.array([n + 1, -5, 0, 0] + [w for r in ep_recs for w in r], np.int32)
+    if slot:   # the fixed verifier: q at the draft's input slot (cursor + 1) of the committed stash
+        qs = new_qstash(len(ids))
+        for _, _, s in at:
+            sid, sq = qslot(qs, s)
+            sid[:] = qids; sq[:] = qp
+        extra = {"bufs": {"epoch": epoch, "ids": np.array(ids, np.int32), "stash": qs["stash"]},
+                 "scalars": {"ep_spans_arg": n + 1, "ep_tokens_arg": len(ids)}}
+        return row, order, p, qids, qp, rows_recs, extra
+    for r, pos, _ in at:
+        sid, sq = stash_slot(st, arm, r, pos)
+        sid[:] = qids; sq[:] = qp
     extra = {"bufs": {"epoch": epoch, "ids": np.array(ids, np.int32), "origins": st["origins"], "arena": st["arena"]},
              "scalars": {"ep_spans_arg": n + 1, "ep_tokens_arg": len(ids), "ep_context_arg": st["context"], "ep_pool_arg": st["pool"]},
              "funcs": st["funcs"]}
@@ -387,7 +424,7 @@ def stash_slot(st, arm, row, pos):
 
 
 def case_reject(rs, head, n=1200, label="reject_distribution"):   # ~1.2 s per span on loomsim
-    row, order, p, qids, qp, recs, extra = rs_setup("reject", n)
+    row, order, p, qids, qp, recs, extra = rs_setup("reject", n, slot=slot_form(rs))
     rows = np.repeat(row[None], len(recs), 0)
     got = run_head(rs, recs, rows, extra=extra)
     plain = run_head(head, recs, rows)
@@ -417,21 +454,23 @@ def case_reject(rs, head, n=1200, label="reject_distribution"):   # ~1.2 s per s
 def case_reject_stash(chain, label="reject_stash"):
     rng = np.random.default_rng(5)
     depth = 7
-    st = new_stash("reject", rows=2, pages=4)
-    temp, top_p, top_k, P = 1.0, 0.9, 12, 21
+    slot = slot_form(chain)
+    st = new_qstash(40) if slot else new_stash("reject", rows=2, pages=4)
+    temp, top_p, top_k, P, S = 1.0, 0.9, 12, 21, 13   # S: the block's verifier slot (its span's cursor); drafts at S + 1 .. S + depth
     blocks = [(record(depth + 1, P, temp, 1, 0, top_p, 1, top_k, 31), 3)]
     ids, scores = [], []
     for j in range(depth):
         ids.append(rng.choice(VS, 16, replace=False).astype(np.int32)); scores.append((rng.standard_normal(16) * 2).astype(f32))
-    drafts = run_chain(chain, blocks, depth, ids, scores, stash=st)[0]
+    drafts = run_chain(chain, blocks, depth, ids, scores, stash=st, slots=[S])[0]
     ok, worst = True, 0.0
     for j in range(depth):
         order, q = cut(scores[j].tolist(), temp, top_k, top_p, 16)
-        sid, sq = stash_read(st, "reject", 1, P + j + 1)
+        sid, sq = qslot(st, S + j + 1) if slot else stash_read(st, "reject", 1, P + j + 1)
         ok &= list(sid) == [int(ids[j][i]) for i in order]
         worst = max(worst, float(np.abs(sq - q).max()))
         ok &= int(drafts[j]) in [int(ids[j][i]) for i, x in zip(order, q) if x > 0]
-    return check(label, ok and worst < 1e-5, f"7 positions: stored ids in sorted order, probabilities within {worst:.1e} of the cut q")
+    return check(label, ok and worst < 1e-5, f"7 positions: stored ids in sorted order, probabilities within {worst:.1e} of the cut q"
+                 + (f", at slots {S + 1}..{S + depth}" if slot else ""))
 
 
 def case_reject_frontier(rs, head, label="reject_frontier"):
@@ -452,16 +491,107 @@ def case_reject_frontier(rs, head, label="reject_frontier"):
         ep.append(record(width, P, 1.0, row, cur, 0.95, flags | (8 << 8), 20, 950 + s))
         recs.append(record(1 if flags & 4 else width, P, 1.0, row, cur, 0.95, 1, 20, 950 + s))
     rows = (rng.standard_normal((3, VS)) * 2.0).astype(f32)
-    extra = {"bufs": {"epoch": np.array([3, -5, 0, 0] + [w for r in ep for w in r], np.int32), "ids": np.array(ids, np.int32),
-                      "origins": st["origins"], "arena": st["arena"]},
-             "scalars": {"ep_spans_arg": 3, "ep_tokens_arg": len(ids), "ep_context_arg": st["context"], "ep_pool_arg": st["pool"]},
-             "funcs": st["funcs"]}
+    epoch = np.array([3, -5, 0, 0] + [w for r in ep for w in r], np.int32)
+    if slot_form(rs):   # the slot-form stash holds exactly the epoch's input slots: a read at cursor + length on the last row leaves it
+        extra = {"bufs": {"epoch": epoch, "ids": np.array(ids, np.int32), "stash": new_qstash(len(ids))["stash"]},
+                 "scalars": {"ep_spans_arg": 3, "ep_tokens_arg": len(ids)}}
+    else:
+        extra = {"bufs": {"epoch": epoch, "ids": np.array(ids, np.int32), "origins": st["origins"], "arena": st["arena"]},
+                 "scalars": {"ep_spans_arg": 3, "ep_tokens_arg": len(ids), "ep_context_arg": st["context"], "ep_pool_arg": st["pool"]},
+                 "funcs": st["funcs"]}
     try:
         got = run_head(rs, recs, rows, extra=extra, check_access=True)
     except loomsim.AccessError as e:
         return check(label, False, str(e))
     plain = run_head(head, recs, rows)
     return check(label, np.array_equal(got, plain), f"3 rows (rows 0 / 1 / 2) keep plain decode's draw, no access past the frontier: {got} vs {plain}")
+
+
+def epoch_bindings(arm, cmd, kernel, stage, params):
+    """{kernel parameter: the @epoch argument it binds} in PKG[arm]'s program (kit/stash_bind.py: kernel launch -> command parameter
+    -> runner call -> @epoch argument)."""
+    prog = os.path.join(PKG[arm], "program")
+    return {q: stash_bind.resolve(prog, cmd, kernel, q, stage)[0] for q in params}
+
+
+def case_reject_epoch(chain, rs, head, arm="reject", n=240, bind=None, label="reject_epoch"):
+    """One epoch as the program binds it (HRX-like E872): @llm_dflash_propose's chain draws each span's draft from the drafter's
+    16 candidates and stores q into the buffers its launch resolves to; @llm_verify's g_head_select_rs reads q from the buffers ITS
+    launch resolves to. Each distinct @epoch allocation is its own array: the writer's starts zeroed, any other one holds target bytes
+    (random), as the target arena does. pkg-d29r's chain writes the drafter cache and its head reads the target arena, so q(d) = 0 and
+    every draft inside p's kept set is accepted: the accept rate is q's mass on p's kept set, not sum min(p, q), and the outputs follow
+    q, not p. BIND: {"writer": {...}, "reader": {...}} overrides the program's bindings (the mutant)."""
+    slot = slot_form(rs)
+    assert slot_form(chain) == slot, "chain and verifier from different stash forms"
+    params = ["%stash"] if slot else ["%origins", "%arena"]
+    wb = (bind or {}).get("writer") or epoch_bindings(arm, "llm_dflash_propose", "g_dfl_chain", "%pstage", params)
+    rb = (bind or {}).get("reader") or epoch_bindings(arm, "llm_verify", "g_head_select_rs", "%vstage", params)
+    rng = np.random.default_rng(17)
+    temp, top_p, top_k, depth = 1.0, 0.95, 20, 1
+    row = (rng.standard_normal(VS) * 1.5).astype(f32)
+    order, p = cut(row.tolist(), temp, top_k, top_p, 64)
+    kept = [order[i] for i in range(len(order)) if p[i] > 0]
+    # q: 8 of p's least likely kept tokens and 8 tokens p cuts, the inside ones heavy: sum min(p, q) is far below q's mass on kept
+    cids = np.array(kept[-8:] + [int(x) for x in rng.choice([i for i in range(VS) if i not in kept], 8, replace=False)], np.int32)
+    cscore = np.concatenate([rng.standard_normal(8) * 0.3 + 1.0, rng.standard_normal(8) * 0.3]).astype(f32)
+    qorder, q = cut(cscore.tolist(), temp, top_k, top_p, 16)
+    qmap = {int(cids[i]): float(x) for i, x in zip(qorder, q)}
+    ntok = 2 * n + 3
+    st = new_stash("reject", rows=5, pages=4) if not slot else None
+    E = {}
+    for name in sorted(set(wb.values()) | set(rb.values())):
+        tables = not slot and name in (wb["%origins"], rb["%origins"])
+        if tables:
+            E[name] = st["origins"].copy()       # Loom uploads the same page ids to both tables
+        elif name in wb.values():
+            E[name] = np.zeros(new_qstash(ntok)["stash"].size if slot else st["arena"].size, np.uint8)
+        else:
+            E[name] = rng.integers(0, 256, new_qstash(ntok)["stash"].size if slot else st["arena"].size).astype(np.uint8)
+    blocks, recs, ep, slots = [], [], [], []
+    for s in range(n):
+        P, r = 30 + (s % 5), s % 4
+        blocks.append((record(depth + 1, P, temp, r, 2 * s, top_p, 1, top_k, 700 + s), 9))
+        slots.append(2 * s)
+    wst = {"stash": E[wb["%stash"]]} if slot else dict(st, origins=E[wb["%origins"]], arena=E[wb["%arena"]])
+    drafts = run_chain(chain, blocks, depth, [cids] * n, [cscore] * n, stash=wst, slots=slots)[:, 0]
+    ids = []
+    for s in range(n):
+        P, r = 30 + (s % 5), s % 4
+        cur = len(ids); ids += [9, int(drafts[s])]
+        ep.append(record(2, P, temp, r, cur, top_p, 1 | 4 | (8 << 8), top_k, 700 + s))
+        recs += [record(1, P, temp, r, cur, top_p, 1, top_k, 700 + s), record(2, P, temp, r, cur, top_p, 1, top_k, 700 + s)]
+    cur = len(ids); ids += [11, 12, 13]
+    ep.append(record(3, 7, temp, 4, cur, top_p, 1, top_k, 77)); recs.append(record(3, 7, temp, 4, cur, top_p, 1, top_k, 77))
+    epoch = np.array([n + 1, -5, 0, 0] + [w for x in ep for w in x], np.int32)
+    if slot:
+        extra = {"bufs": {"epoch": epoch, "ids": np.array(ids, np.int32), "stash": E[rb["%stash"]]},
+                 "scalars": {"ep_spans_arg": n + 1, "ep_tokens_arg": len(ids)}}
+    else:
+        extra = {"bufs": {"epoch": epoch, "ids": np.array(ids, np.int32), "origins": E[rb["%origins"]], "arena": E[rb["%arena"]]},
+                 "scalars": {"ep_spans_arg": n + 1, "ep_tokens_arg": len(ids), "ep_context_arg": st["context"], "ep_pool_arg": st["pool"]},
+                 "funcs": st["funcs"]}
+    rows = np.repeat(row[None], len(recs), 0)
+    got = run_head(rs, recs, rows, extra=extra)
+    drafted = got[0:2 * n:2]
+    pos = {tk: i for i, tk in enumerate(order)}
+    counts = np.zeros(len(order))
+    stray = 0
+    for g in drafted:
+        if int(g) in pos:
+            counts[pos[int(g)]] += 1
+        else:
+            stray += 1
+    stat, k, pv = chi2(counts, p)
+    acc = float((drafted == drafts).mean())
+    exp_acc = sum(min(p[i], qmap.get(tk, 0.0)) for i, tk in enumerate(order))
+    q_on_kept = sum(x for tk, x in qmap.items() if tk in kept)
+    in_q = bool(all(int(d) in qmap and qmap[int(d)] > 0 for d in drafts))
+    where = f"writer {sorted(wb.items())} reader {sorted(rb.items())}"
+    ok = check(label, stray == 0 and pv > 1e-3 and in_q, f"chi2 {stat:.1f} dof {k} p {pv:.3g}, {stray} outside p's kept set, drafts in q "
+               f"{in_q}, n {n}; {where}")
+    ok &= check(label + "_accept_rate", abs(acc - exp_acc) < 4 * np.sqrt(exp_acc * (1 - exp_acc) / n),
+                f"accepted {acc:.3f} vs sum min(p, q) {exp_acc:.3f} (4 sigma; q's mass on p's kept set, what a q = 0 read accepts: {q_on_kept:.3f})")
+    return ok
 
 
 # ---------------------------------------------------------------------------------------------------------------- mutants
@@ -497,6 +627,8 @@ def main():
         case_reject_stash(C["reject"])
     if run("reject_frontier"):
         case_reject_frontier(RS, H["reject"])
+    if run("reject_epoch"):
+        case_reject_epoch(C["reject"], RS, H["reject"])
     if a.mutants:
         print("\n# mutants (each must turn its case red)")
         before = list(FAILS)
@@ -526,8 +658,18 @@ def main():
             mut(RS, "%rs_drafted = index.cmp ult, %rs_jj1, %rs_len_i : index", "%rs_drafted = index.cmp ule, %rs_jj1, %rs_len_i : index"), H["reject"], n=600, label="M10 reject_distribution")))
         M.append(("stash: uncut weights (w / total, not kept)", lambda: case_reject_stash(
             mut(cr, "%st_qk = scf.select %st_kept, %st_q, %zero_f : f32", "%st_qk = scf.select %st_in_k, %st_q, %zero_f : f32"), label="M11 reject_stash")))
-        M.append(("stash: stored at the anchor position P", lambda: case_reject_stash(
-            mut(cr, "%st_pos_b = scalar.assume %dq_position", "%st_pos_b = scalar.assume %bpos"), label="M12 reject_stash")))
+        if slot_form(cr):
+            M.append(("stash: stored at the block's own slot (not slot + j + 1)", lambda: case_reject_stash(
+                mut(cr, "%st_s32 = scalar.addi %st_slot32, %dq_jp : i32", "%st_s32 = scalar.addi %st_slot32, %c0_i32 : i32"), label="M12 reject_stash")))
+        else:
+            M.append(("stash: stored at the anchor position P", lambda: case_reject_stash(
+                mut(cr, "%st_pos_b = scalar.assume %dq_position", "%st_pos_b = scalar.assume %bpos"), label="M12 reject_stash")))
+        M.append(("verifier: every row reads cursor + length (E871's slot select reverted)", lambda: case_reject_frontier(
+            mut(RS, "%rs_slot32 = scf.select %rs_spec, %rs_next32, %rs_cursor32 : i32", "%rs_slot32 = scalar.addi %rs_next32, %rs_c0_i32 : i32"),
+            H["reject"], label="M14 reject_frontier")))
+        M.append(("binding: the verifier reads q from another allocation (E872's shape)", lambda: case_reject_epoch(
+            C["reject"], RS, H["reject"], n=120, bind={"reader": {q: "%results" for q in (["%stash"] if slot_form(RS) else ["%origins", "%arena"])}},
+            label="M15 reject_epoch")))
         M.append(("head: key the draw by the record start only (plain and verify forms then differ)", lambda: case_plain_vs_spec(
             "gumbel", mut(hg, "%position = scalar.addi %start32, %length32 : i32", "%position = scalar.addi %start32, %c0_i32 : i32"),
             C["gumbel"], seeds=(1,))))

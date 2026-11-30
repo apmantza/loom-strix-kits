@@ -13,6 +13,10 @@ Native contract: hrx-system loom/src/loom/serve/service/text/{model,storage,epoc
 """
 import os
 import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import sampling  # noqa: E402  kit/sampling.py: DRAFT_REJECT and its q stash layout
 
 
 def hx(s):
@@ -247,6 +251,13 @@ global.rodata.def @draft_scope = bytes("{hx("draft")}")
 
 
 # ---------------------------------------------------------------------------------------------------
+def q_stash(draft):
+    """DRAFT_REJECT with the DFlash drafter: the propose stage also binds the committed allocation, which holds the q stash past
+    its packet (kit/sampling.py STASH_*; HRX-like E872: the verifier read q from the target arena while the chain wrote it into
+    the drafter cache). build.py checks the program's binding with kit/stash_bind.py."""
+    return sampling.REJECT and draft["kind"] == "dflash"
+
+
 def patch_storage(text, cfg, draft):
     """Draft allocations 6..10, the draft cache region and the draft page table."""
     H = cfg["hidden"]
@@ -261,6 +272,15 @@ def patch_storage(text, cfg, draft):
         from gen_dflash import kv8_draft   # same module dir; one answer for kernels, storage and the pool estimate
         if kv8_draft():   # gen_dflash.py KV8 drafter: int8 code slots + one scale plane (same POSB / planes there)
             pos_bytes, planes = draft["kv_heads"] * draft["head_dim"], 2 * draft["layers"] + 1
+    stash = q_stash(draft)
+    stash_storage = (f"""  // DRAFT_REJECT's q stash (kit/sampling.py STASH_*): one {sampling.STASH_SLOT}-byte slot per epoch input, past the packet's
+  // largest extent (16 + 40 x 8192 bytes); the propose chain writes it and the verify head reads it in the same epoch.
+  %stash_origin = scalar.constant {sampling.STASH_ORIGIN} : i64
+  %stash_slot = scalar.constant {sampling.STASH_SLOT} : i64
+  %stash_slots = scalar.muli %maximum, %stash_slot : i64
+  %stash_end = scalar.addi %stash_origin, %stash_slots : i64
+  %committed_bytes_rs = scalar.maxui %committed_bytes, %stash_end : i64
+""" if stash else "")
     sig_old = "func.def public @llm_storage(%maximum: i64, %span_capacity: i64, %context: i64, %pool: i64, %rows: i64, %pins: i64) -> (buffer, buffer, buffer, buffer, buffer) {\n"
     text = _sub(text, sig_old, sig_old.replace("%pins: i64)", "%pins: i64, %drafting: i64)") +
                 "  // drafting = 0 (draft_depth 0 at serve time): no drafter allocations, one cache region, no draft table.\n"
@@ -297,7 +317,7 @@ def patch_storage(text, cfg, draft):
   %draft_plane_bytes = scalar.muli %pool, %draft_pos_bytes : i64
   %draft_bytes = scalar.muli %draft_plane_bytes, %draft_planes : i64
   %carry_on = scf.select %on, %carry_bytes, %c0_i64 : i64
-  %committed_on = scf.select %on, %committed_bytes, %c0_i64 : i64
+{stash_storage}  %committed_on = scf.select %on, %committed_bytes{"_rs" if stash else ""}, %c0_i64 : i64
   %results_on = scf.select %on, %results_bytes, %c0_i64 : i64
   %draft_on = scf.select %on, %draft_bytes, %c0_i64 : i64
   %table_on = scf.select %on, %table_bytes, %c0_i64 : i64
@@ -347,6 +367,7 @@ def patch_storage(text, cfg, draft):
 # ---------------------------------------------------------------------------------------------------
 def patch_control(text, cfg, draft):
     set_gates(cfg)
+    stash = q_stash(draft)
     gate_pre = gate_epoch = ""
     L1 = "    %length = view.load %requests[%sr, 0] : view<[%plan_extent]x9xi32> -> i32\n"
     L2 = "    %length32 = view.load %requests[%sr, 0] : view<[%plan_extent]x9xi32> -> i32\n"
@@ -667,7 +688,7 @@ func.def public @epoch(%control_state: buffer, %shape: i32, %proposes: i32, %ver
     %last = scalar.subi %levels, %c1 : i32
     %chosen = scalar.minui %level, %last : i32
     %pstage = scalar.addi %propose_first, %chosen : i32
-{"    %proposal = func.call @execute_4(%pstage, %metadata, %tokens, %draft_origins, %draft_cache) : (i32, hal.buffer, hal.buffer, hal.buffer, hal.buffer) -> (i64)" if dflash else ("    %proposal = func.call @execute_5(%pstage, %metadata, %tokens, %origins, %state, %carry) : (i32, hal.buffer, hal.buffer, hal.buffer, hal.buffer, hal.buffer) -> (i64)" if draft["kind"] == "assist" else "    %proposal = func.call @execute_5(%pstage, %metadata, %tokens, %draft_origins, %draft_cache, %carry) : (i32, hal.buffer, hal.buffer, hal.buffer, hal.buffer, hal.buffer) -> (i64)")}
+{("    %proposal = func.call @execute_5(%pstage, %metadata, %tokens, %draft_origins, %draft_cache, %committed) : (i32, hal.buffer, hal.buffer, hal.buffer, hal.buffer, hal.buffer) -> (i64)" if stash else "    %proposal = func.call @execute_4(%pstage, %metadata, %tokens, %draft_origins, %draft_cache) : (i32, hal.buffer, hal.buffer, hal.buffer, hal.buffer) -> (i64)") if dflash else ("    %proposal = func.call @execute_5(%pstage, %metadata, %tokens, %origins, %state, %carry) : (i32, hal.buffer, hal.buffer, hal.buffer, hal.buffer, hal.buffer) -> (i64)" if draft["kind"] == "assist" else "    %proposal = func.call @execute_5(%pstage, %metadata, %tokens, %draft_origins, %draft_cache, %carry) : (i32, hal.buffer, hal.buffer, hal.buffer, hal.buffer, hal.buffer) -> (i64)")}
   }}
   %target = scf.if %verify -> (i64) {{
     %vstage_table = view.load %verify_view[%{eff}] : view<128xi32> -> i32
