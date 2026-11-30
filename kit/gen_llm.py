@@ -6514,6 +6514,10 @@ if __name__ == "__main__":
     text = f16o11.apply(text, L)
     import f16o_o   # F16O_O=1 (HRX-like E375): the attention / GDN output producers write %o16 (and %s_o) themselves; unset: unchanged
     text = f16o_o.apply(text, L)
+    if os.environ.get("GEMM256_FLATADDR", "0") not in ("", "0", "false", "no", "off"):   # kit/gemm_flataddr.py (HRX-like E345): on the final text
+        import gemm_flataddr
+        text, _done = gemm_flataddr.apply(text)
+        print("GEMM256_FLATADDR:", ", ".join(_done), file=sys.stderr)
     if os.environ.get("GEMM_WAVE_SKIP", "0") not in ("", "0", "false", "no", "off"):   # kit/gemm_wave_skip.py (HRX-like E635, shortpf O4): after FLATADDR
         import gemm_wave_skip
         text, _done = gemm_wave_skip.apply(text)

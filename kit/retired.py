@@ -21,9 +21,6 @@ RETIRED = {
     "KV8_SPLIT_VZERO": (("1",), (), ("KV8",)),   # the KV8 guard (E444) is always on; without KV8 it still selects the f16 clamp
     # folded into FLASH2_PF11 as an index.assume fact in the hot copy (flash2_peel.hot_key_fact; E629 -> E845 / E856)
     "FLASH2_KV8_KVSEL": (("0",), ("KV8", "FLASH2_PF11"), ()),
-    # retired on Loom 0.3.0 (builtin-adopt-1130): 0.3.0 addresses the 256-row f16 GEMMs' loads itself; the text pass made the served
-    # hot loop longer (263 -> 250 instructions without it, HRX-like W/static-1130/builtin-adopt NOTES.md); code deleted (E345 kept it on 0.2.0)
-    "GEMM256_FLATADDR": (OFF, (), ()),
     # folded into FLASH2_SX11 (E462 / E477)
     "FLASH2_SXH": (("1",), ("FLASH2_SX11",), ()),
     # folded defaults (no recipe set them off)
