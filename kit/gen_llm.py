@@ -16,6 +16,7 @@ import json, math, os, subprocess, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import retired  # noqa: E402
+import cmd_concurrent  # noqa: E402  CMD_CONCURRENT (HRX-like E853 / E861): command.concurrent projection groups
 import textpass  # noqa: E402  fail-closed text rewrites (rules 4)
 retired.check()   # a retired switch (switch census 11-25) set to anything the kit no longer builds stops here, before the config is read
 from gen_gdn import gdn_geometry, gdn_kernels, recurrence_pf, split_qgate, chunk_mode, fused_mode  # noqa: E402
@@ -5344,11 +5345,19 @@ def gdn_layer(i, b, nm, sz, par):
                f"  }} else {{\n  // gdn-chain: %layer_{i}\n{rest}\n  }}\n  // gdn-fused-end: %layer_{i}")
     else:
         MIX = f"{FRONT}\n{REC}\n{GATE}"
-    T = P + [
-        "  " + lin(fmt_of(nm("attn_qkv")), "%h", "%s_h", f"%wqkv_{i}", sz("attn_qkv"), "%gq", "%nH", "%nC", H) + "\n",
-        "  " + lin(fmt_of(nm("attn_gate")), "%h", "%s_h", f"%wz_{i}", sz("attn_gate"), "%gz", "%nH", "%nVD", H) + "\n",
-        ab_q8("  " + lin_mv(fmt_of(nm("ssm_alpha")), "%h", f"%walpha_{i}", sz("ssm_alpha"), "%galpha", "%nHV", H), True) + "\n",
-        ab_q8("  " + lin_mv(fmt_of(nm("ssm_beta")), "%h", f"%wbeta_{i}", sz("ssm_beta"), "%gbeta", "%nHV", H), False) + "\n",
+    QKV = "  " + lin(fmt_of(nm("attn_qkv")), "%h", "%s_h", f"%wqkv_{i}", sz("attn_qkv"), "%gq", "%nH", "%nC", H) + "\n"
+    Z = "  " + lin(fmt_of(nm("attn_gate")), "%h", "%s_h", f"%wz_{i}", sz("attn_gate"), "%gz", "%nH", "%nVD", H) + "\n"
+    AB = [ab_q8("  " + lin_mv(fmt_of(nm("ssm_alpha")), "%h", f"%walpha_{i}", sz("ssm_alpha"), "%galpha", "%nHV", H), True) + "\n",
+          ab_q8("  " + lin_mv(fmt_of(nm("ssm_beta")), "%h", f"%wbeta_{i}", sz("ssm_beta"), "%gbeta", "%nHV", H), False) + "\n"]
+    if cmd_concurrent.ON:   # {qkv, alpha, beta}, chain front, {recurrence, z}, rest (kit/cmd_concurrent.py: the hazard argument)
+        if fused_mode(g) or chunk_mode(g) == "group" or "@g_quant_q8[" in "".join(AB):
+            raise SystemExit("CMD_CONCURRENT: GDN groups are defined for the gfx11 chain without GDN_AB_Q8 only")
+        REC0, _, REC_REST = REC.partition("\n")
+        PROJ = [cmd_concurrent.group([QKV] + AB)]
+        MIX = f"{FRONT}\n" + cmd_concurrent.group([REC0, Z]) + (f"{REC_REST}\n" if REC_REST else "") + GATE
+    else:
+        PROJ = [QKV, Z] + AB
+    T = P + PROJ + [
         f"""{MIX}
   scf.if %gemm {{
     kernel.launch @g_row_scale_f16[%t](%t, %nVD, %o, %s_o, %o16) : [index](index, index, buffer, buffer, buffer)
@@ -6025,9 +6034,11 @@ command.def public @llm_advance() launch(%weights: buffer, %residual: buffer, %m
         T.append(bias_par)
         if POST_NORM:
             T += [par("post_attn", "post_attention_norm", f"view<{H}xf32>"), par("post_ffn", "post_ffw_norm", f"view<{H}xf32>")]
+        cv_q = None
         if FUSED_Q and i not in RECUR:
             T.append("  " + lin(fmt_of(nm("attn_q")), "%h", "%s_h", f"%wq_{i}", sz("attn_q"), "%qg", "%nH", "%nQ2", H) + "\n")
             T.append("  kernel.launch @g_split_qgate[%t](%t, %qg, %q, %gate) : [index](index, buffer, buffer, buffer)\n")
+            cv_q = len(T) - 2   # CMD_CONCURRENT: q's block and its split, regrouped with k and v below
         # same format and size: one dual-weight launch at 8/16 tokens (PAIR_PROJ)
         same = lambda a, b: fmt_of(nm(a)) == fmt_of(nm(b)) and sz(a) == sz(b)
         qg = GATE and not FUSED_Q and not HEAD_GATE and not QKV_FUSED and i not in RECUR and same("attn_q", "attn_gate") and PAIR_PROJ in ("1", "qg")
@@ -6047,6 +6058,16 @@ command.def public @llm_advance() launch(%weights: buffer, %residual: buffer, %m
         else:
           T.append("  " + lin(fmt_of(nm("attn_k")), "%h", "%s_h", f"%wk_{i}", sz("attn_k"), "%k", "%nH", "%nKV", H) + "\n")
           T.append("  " + lin(fmt_of(nm("attn_v")), "%h", "%s_h", f"%wv_{i}", sz("attn_v"), "%v", "%nH", "%nKV", H) + "\n")
+          # LAST_ROWS (kit/last_rows.py) reorders the last layer's q block after V and relies on serial order there: that layer stays serial
+          if cmd_concurrent.ON and not (i == L - 1 and os.environ.get("LAST_ROWS", "0") not in ("", "0", "false", "no", "off")):
+              # matvec q / k / v in one command.concurrent, GEMMs serial, then the split (kit/cmd_concurrent.py)
+              if cv_q is None or len(T) != cv_q + 4:
+                  raise SystemExit("CMD_CONCURRENT: attention groups are defined for the fused q+gate projection followed by k and v only")
+              q, split, k, v = T[cv_q:]
+              T[cv_q:] = [cmd_concurrent.attention([q, k, v], split)]
+              cv_q = "done"
+        if cmd_concurrent.ON and i not in RECUR and cv_q != "done" and not (i == L - 1 and os.environ.get("LAST_ROWS", "0") not in ("", "0", "false", "no", "off")):
+            raise SystemExit(f"CMD_CONCURRENT: layer {i}: attention projections not in the grouped shape (fused q+gate, then k and v)")
         if HEAD_GATE and i not in RECUR:   # one logit per query head (n = QH: always the matvec kernels)
             T.append("  " + lin_mv(fmt_of(nm("attn_gate")), "%h", f"%wg_{i}", sz("attn_gate"), "%gh", nqh, H) + "\n")
             T.append("  kernel.launch @g_gate_heads[%t](%t, %gh, %gate) : [index](index, buffer, buffer)\n")
