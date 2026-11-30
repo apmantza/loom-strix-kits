@@ -289,7 +289,11 @@ REJECT_ROWS = """        // DRAFT_REJECT: is this head row a drafted position (r
         }
         // the draft d at input cursor + length (the verifier's input after this row's), its stash, q(d) and p(d)
         %rs_cursor32 = view.load %packets[%span, 4] : view<[%spans]x9xi32> -> i32
-        %rs_slot32 = scalar.addi %rs_cursor32, %length32 : i32
+        // a row that verifies no draft (rs_spec false) reads its own input slot and position instead: cursor + length is one past the
+        // epoch's ids on the last row, and start + length can sit on the page past the row's frontier, whose map entry the runtime does
+        // not maintain (HRX-like E871: a page fault on live under two concurrent agents). Its draw ignores both values.
+        %rs_next32 = scalar.addi %rs_cursor32, %length32 : i32
+        %rs_slot32 = scf.select %rs_spec, %rs_next32, %rs_cursor32 : i32
         %rs_c8 = index.constant 8 : index
         %rs_mixed = scalar.cmpi ne, %rs_mixed_word, %rs_c0_i32 : i32
         %rs_stride = scf.select %rs_mixed, %rs_c8, %c1 : index
@@ -303,7 +307,8 @@ REJECT_ROWS = """        // DRAFT_REJECT: is this head row a drafted position (r
         %rs_row32 = view.load %packets[%span, 3] : view<[%spans]x9xi32> -> i32
         %rs_row_b = scalar.assume %rs_row32 [range(%rs_row32, 0, 2147483646)] : i32
         %rs_row = index.cast %rs_row_b : i32 to index
-        %rs_pos_b = scalar.assume %position [range(%position, 0, 262143)] : i32
+        %rs_qpos = scf.select %rs_spec, %position, %start32 : i32
+        %rs_pos_b = scalar.assume %rs_qpos [range(%rs_qpos, 0, 262143)] : i32
         %rs_pos = index.cast %rs_pos_b : i32 to index
         %rs_c15 = index.constant 15 : index
         %rs_c16i = index.constant 16 : index

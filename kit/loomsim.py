@@ -67,8 +67,12 @@ def _funcs(text):
     return out
 
 
+class AccessError(Exception):
+    """an active lane accessed a view outside its buffer (run(..., check_access=True))"""
+
+
 class Sim:
-    def __init__(self, text, buffers, scalars, wg_size, funcs=""):
+    def __init__(self, text, buffers, scalars, wg_size, funcs="", check_access=False):
         launch = text[text.index("} launch(") + len("} launch("):]
         sig, body = launch.split(") {", 1)
         self.args = [a.split(":")[0].strip()[1:] for a in sig.split(",") if a.strip()]
@@ -76,6 +80,17 @@ class Sim:
         self.tree = _blocks([ln.strip() for ln in body.splitlines() if ln.strip() and not ln.strip().startswith("//")])
         self.buffers, self.scalars, self.N = buffers, scalars, wg_size
         self.funcs, self.alias = _funcs(funcs), {}
+        self.check_access = check_access
+
+    def bounds(self, name, arr, flat, mask, n=1):
+        """check_access (Loom's --sanitizer=access, on the simulator): an active lane's access outside its view's buffer raises.
+        Without it, loads clip into the buffer (a value test, not a bounds test)."""
+        if self.check_access:
+            bad = mask & ((flat < 0) | (flat + n > arr.size))
+            if bad.any():
+                i = int(np.nonzero(bad)[0][0])
+                raise AccessError(f"loomsim access: view %{name} element {int(flat[i])} (+{n}) outside its buffer's {arr.size} "
+                                  f"elements, workgroup {self.wg}, lane {i}")
 
     def run(self, grid):
         for z in range(grid[2]):
@@ -266,12 +281,14 @@ class Sim:
         m = re.match(r"%(\w+) = view\.load %(\w+)\[([^\]]+)\] : view<[^>]+> -> \w+$", ln)
         if m:
             arr, flat = self.mem(m.group(2), m.group(3).split(","), env)
+            self.bounds(m.group(2), arr, flat, mask)
             safe = np.where(mask, flat, 0)
             env[m.group(1)] = arr[np.clip(safe, 0, arr.size - 1)].copy()
             return
         m = re.match(r"view\.store %(\w+), %(\w+)\[([^\]]+)\] : ", ln)
         if m:
             arr, flat = self.mem(m.group(2), m.group(3).split(","), env)
+            self.bounds(m.group(2), arr, flat, mask)
             v = env[m.group(1)]
             for i in np.nonzero(mask)[0]:
                 arr[flat[i]] = v[i]
@@ -280,6 +297,7 @@ class Sim:
         if m:
             arr, flat = self.mem(m.group(2), m.group(3).split(","), env)
             n = int(m.group(4))
+            self.bounds(m.group(2), arr, flat, mask, n)
             safe = np.where(mask, flat, 0)
             env[m.group(1)] = arr[np.clip(safe[:, None] + np.arange(n), 0, arr.size - 1)].copy()
             return
@@ -296,6 +314,7 @@ class Sim:
         if m:
             arr, flat = self.mem(m.group(2), m.group(3).split(","), env)
             v, n = env[m.group(1)], int(m.group(4))
+            self.bounds(m.group(2), arr, flat, mask, n)
             for i in np.nonzero(mask)[0]:
                 arr[flat[i]:flat[i] + n] = v[i]
             return
@@ -421,6 +440,7 @@ class Sim:
         raise SystemExit("loomsim: a function without func.return")
 
 
-def run(text, buffers, scalars, grid, wg_size, funcs=""):
-    """FUNCS: module text holding the `func.def inline` functions the kernel calls (e.g. a package's whole llm.loom)."""
-    Sim(text, buffers, scalars, wg_size, funcs).run(grid)
+def run(text, buffers, scalars, grid, wg_size, funcs="", check_access=False):
+    """FUNCS: module text holding the `func.def inline` functions the kernel calls (e.g. a package's whole llm.loom).
+    CHECK_ACCESS: raise AccessError on an active lane's out-of-bounds view access (Sim.bounds)."""
+    Sim(text, buffers, scalars, wg_size, funcs, check_access).run(grid)

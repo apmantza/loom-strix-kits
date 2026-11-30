@@ -275,7 +275,53 @@ def reject_cases(lib, save, rng, cfg):
     t = c.text()
     save("reject_accept_expectn", np.array(wrong, np.int32))
     out += [t, _negtwin(t, 'path("reject_accept_expect.npy")', 'path("reject_accept_expectn.npy")')]
+    out.append(reject_frontier_case(lib, save, rng, cfg))
     return out
+
+
+def reject_frontier_case(lib, save, rng, cfg):
+    """reject_frontier (HRX-like E871): rows that verify no draft must not dereference the page map at their next position.
+    Loom 0.2.0 maps a row's pages only up to ceil((position + extent) / 16) (serve/service/text/state.c, epoch growth), so the
+    next position start + length of a span whose end falls on a page boundary indexes map[block_count], an entry the runtime never
+    uploads for that row (stale, or host-heap garbage after a full-table re-upload). pkg-d29r's g_head_select_rs read the q stash
+    through that entry on every sampled row; live faulted (TCP read, PERMISSION_FAULTS 0x3) under two concurrent agents. Rows 1 and
+    2 end at position 48 with their page 3 past the frontier and poisoned; row 0 ends
+    inside its frontier. Every row verifies no draft, so each must return g_head_select's draw and read nothing out of bounds.
+    The poisoned entry names the first page past the case's arena (not a far address: an unsanitized run of the defective text
+    reads just past the buffer instead of faulting the GPU), so the case reds only under loom-test --sanitizer=access; the values
+    match either way (non-drafted rows ignore what they read). The CPU twin (test_draft_couple.py reject_frontier) reds without a GPU."""
+    V = cfg["vocab"]
+    CH = (V + 127) // 128
+    rows, pages = 4, 4
+    poison = 2 * rows * pages        # the arena holds 2 planes of rows * pages pages: the first page past its end
+    ep, rows_r, ids, lgs = [], [], [], []
+    for s, (row, P, width, flags) in enumerate([(0, 40, 1, 1 | 4), (1, 47, 1, 1 | 4), (2, 45, 3, 1)]):
+        cur = len(ids); ids += [int(x) for x in rng.integers(0, V, width)]
+        ep.append(_rec(width, P, 1.0, row, cur, 0.95, flags | (8 << 8), 20, 950 + s))
+        rows_r.append(_rec(1 if flags & 4 else width, P, 1.0, row, cur, 0.95, 1, 20, 950 + s))
+        lgs.append((rng.standard_normal(CH * 128) * 2.0).astype(f32))
+    lg = np.array(lgs); lg[:, V:] = -3.0e38
+    c = _Case("reject_frontier", save)
+    P_bytes = _posb(lib)
+    pool = rows * pages * 16
+    orig = np.zeros(rows * 40 + 64 + rows * pages * 4, np.uint8)
+    o64 = orig[:rows * 40].view(np.int64).reshape(rows, 5)
+    base = rows * 40 + 64
+    for r in range(rows):
+        o64[r, 4] = base + r * pages * 4
+        m = [r * pages + pages - 1 - i for i in range(pages)]
+        if r in (1, 2):
+            m[48 // 16] = poison    # page 3: past rows 1 and 2's frontier (their spans end at position 47)
+        orig[base + r * pages * 4: base + (r + 1) * pages * 4].view(np.int32)[:] = m
+    st = {"origins": c.inp("origins", orig.view(np.int8)), "arena": c.inp("arena", np.zeros(pool * P_bytes * 2, np.int8)),
+          "ctx": c.lit("ctx", pages * 16), "pool": c.lit("pool", pool)}
+    epoch, idsv = c.inp("epoch", _meta(ep)), c.inp("ids", np.array(ids, np.int32))
+    lits = [c.lit("eps", len(ep)), c.lit("ept", len(ids)), st["ctx"], st["pool"]]
+    a = _head(c, "h", rows_r, lg, CH)
+    b = _head(c, "r", rows_r, lg, CH, "g_head_select_rs", [x[0] for x in lits] + [epoch[0], idsv[0], st["origins"][0], st["arena"][0]],
+              [x[1] for x in lits] + [epoch[1], idsv[1], st["origins"][1], st["arena"][1]])
+    c.checks.append(f"  check.expect.equal actual({b[0]}) expected({a[0]}) : {a[1]}")
+    return c.text()
 
 
 def cases(lib, save, rng, ks="", cfg=None):

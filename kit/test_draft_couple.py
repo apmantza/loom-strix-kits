@@ -19,6 +19,9 @@ kernels are not under test: the coupling acts on the scores after them). Recurre
   sum min(p, q), and leaves every row that is not a drafted position with plain decode's draw (bit-equal);
 - reject_stash: the chain stores the distribution it drew from (ids in its sorted order, kept probabilities) where the verifier
   reads it (a stash of another position or of uncut weights makes the residual wrong: inexact in distribution).
+- reject_frontier: rows that verify no draft read no page-map entry past their row's frontier and no id past the epoch's
+  (HRX-like E871: pkg-d29r read the q stash at start + length on every sampled row; Loom leaves that map entry unmaintained when
+  the span ends on a page boundary, and live faulted under two concurrent agents). loomsim's check_access is the bounds check.
 usage: python3 test_draft_couple.py [--mutants] [--only NAME]   (exit 1 on a failure; packages: env PKG_OFF / PKG_QUANTILE /
 PKG_GUMBEL / PKG_REJECT, default W's pkg-k3c4 / pkg-d29q / pkg-d29g / pkg-d29r). --mutants runs each guard's mutant: every one
 must turn its case red (the output is the mutation table)."""
@@ -105,7 +108,7 @@ def record(length, position, temp, row, cursor, top_p, flags, top_k, seed):
 
 
 # ---------------------------------------------------------------------------------------------------------------- kernels
-def run_head(text, recs, logits, eos=-5, extra=None):
+def run_head(text, recs, logits, eos=-5, extra=None, check_access=False):
     """g_head_select(_rs) over rows: recs [n][9], logits [n][VS] (f32). Returns the n drawn tokens."""
     n = len(recs)
     meta = np.array([n, eos, 0, 0] + [w for r in recs for w in r], np.int32)
@@ -122,7 +125,7 @@ def run_head(text, recs, logits, eos=-5, extra=None):
     sc = {"spans_arg": n}
     if extra:
         bufs.update(extra["bufs"]); sc.update(extra["scalars"])
-    loomsim.run(text, bufs, sc, (n, 1, 1), 256, funcs=extra.get("funcs", "") if extra else "")
+    loomsim.run(text, bufs, sc, (n, 1, 1), 256, funcs=extra.get("funcs", "") if extra else "", check_access=check_access)
     return out
 
 
@@ -431,6 +434,36 @@ def case_reject_stash(chain, label="reject_stash"):
     return check(label, ok and worst < 1e-5, f"7 positions: stored ids in sorted order, probabilities within {worst:.1e} of the cut q")
 
 
+def case_reject_frontier(rs, head, label="reject_frontier"):
+    """Rows that verify no draft read nothing past their row's frontier (HRX-like E871; the GPU twin is ktest_couple.py
+    reject_frontier_case, same layout). Loom 0.2.0 maps a row's pages up to ceil((position + extent) / 16) per epoch, so the next
+    position of a span ending on a page boundary indexes a map entry Loom never uploads; pkg-d29r's verifier read the q stash through
+    it on every sampled row and live faulted under two concurrent agents. Rows 1 and 2 end at position 47 with map entry 3 poisoned
+    (physical page 2^27 - 1); every row must keep plain decode's draw and every access stay inside its buffer (loomsim check_access)."""
+    rng = np.random.default_rng(11)
+    st = new_stash("reject", rows=4, pages=4)
+    m32 = st["origins"].view(np.int32)
+    base = (4 * 40 + 64) // 4
+    for r in (1, 2):
+        m32[base + r * 4 + 48 // 16] = (1 << 27) - 1
+    ep, recs, ids = [], [], []
+    for s, (row, P, width, flags) in enumerate([(0, 40, 1, 1 | 4), (1, 47, 1, 1 | 4), (2, 45, 3, 1)]):
+        cur = len(ids); ids += [int(x) for x in rng.integers(0, VS, width)]
+        ep.append(record(width, P, 1.0, row, cur, 0.95, flags | (8 << 8), 20, 950 + s))
+        recs.append(record(1 if flags & 4 else width, P, 1.0, row, cur, 0.95, 1, 20, 950 + s))
+    rows = (rng.standard_normal((3, VS)) * 2.0).astype(f32)
+    extra = {"bufs": {"epoch": np.array([3, -5, 0, 0] + [w for r in ep for w in r], np.int32), "ids": np.array(ids, np.int32),
+                      "origins": st["origins"], "arena": st["arena"]},
+             "scalars": {"ep_spans_arg": 3, "ep_tokens_arg": len(ids), "ep_context_arg": st["context"], "ep_pool_arg": st["pool"]},
+             "funcs": st["funcs"]}
+    try:
+        got = run_head(rs, recs, rows, extra=extra, check_access=True)
+    except loomsim.AccessError as e:
+        return check(label, False, str(e))
+    plain = run_head(head, recs, rows)
+    return check(label, np.array_equal(got, plain), f"3 rows (rows 0 / 1 / 2) keep plain decode's draw, no access past the frontier: {got} vs {plain}")
+
+
 # ---------------------------------------------------------------------------------------------------------------- mutants
 def mut(text, a, b, n=1):
     assert text.count(a) == n, f"mutant anchor found {text.count(a)} times: {a!r}"
@@ -462,6 +495,8 @@ def main():
         case_reject(RS, H["reject"])
     if run("reject_stash"):
         case_reject_stash(C["reject"])
+    if run("reject_frontier"):
+        case_reject_frontier(RS, H["reject"])
     if a.mutants:
         print("\n# mutants (each must turn its case red)")
         before = list(FAILS)
