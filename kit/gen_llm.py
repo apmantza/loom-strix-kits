@@ -20,6 +20,7 @@ import textpass  # noqa: E402  fail-closed text rewrites (rules 4)
 retired.check()   # a retired switch (switch census 11-25) set to anything the kit no longer builds stops here, before the config is read
 from gen_gdn import gdn_geometry, gdn_kernels, recurrence_pf, split_qgate, chunk_mode, fused_mode  # noqa: E402
 from formats import SPLIT, SCALE_DIV  # noqa: E402
+import sampling  # noqa: E402  the token draw (target, coupled drafter, rejection verify): one emitter (HRX-like draft-1129)
 
 CFG = json.load(open(os.environ.get("LLM_CONFIG") or sys.argv[1]))
 H = CFG["hidden"]; HG = H // 32          # hidden size, 32-value groups per hidden row
@@ -4164,81 +4165,7 @@ kernel.def export("g_head_select") @g_head_select(%spans: index) {{
           scf.yield %best, %winner : f32, i32
         }}
         kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-        // One lane: softmax(l / T) over the k candidates, keep the top-p prefix, draw.
-        %one_f = scalar.constant 1.0 : f32
-        %p_ok = scalar.cmpf ogt, %top_p_raw, %zero_f : f32
-        %p_low = scalar.minnumf %top_p_raw, %one_f : f32
-        %top_p = scf.select %p_ok, %p_low, %one_f : f32
-        %inv_t = scalar.divf %one_f, %temperature : f32
-        %m = view.load %cand_v[0] : view<64xf32> -> f32
-        %total = scf.for %r = [%c0 to %k step %c1](%acc = %zero_f : f32) -> (f32) {{
-          %rr = index.assume %r [range(%r, 0, 63)] : index
-          %l = view.load %cand_v[%rr] : view<64xf32> -> f32
-          %d = scalar.subf %l, %m : f32
-          %ds = scalar.mulf %d, %inv_t : f32
-          %w = scalar.expf<afn> %ds : f32
-          %next = scalar.addf %acc, %w : f32
-          scf.yield %next : f32
-        }}
-        %mass = scalar.mulf %top_p, %total : f32
-        // Candidates kept: the shortest prefix whose weight reaches top_p of the total.
-        %kept_total, %kept_done = scf.for %r = [%c0 to %k step %c1](%acc = %zero_f : f32, %done = %greedy : i1) -> (f32, i1) {{
-          %rr = index.assume %r [range(%r, 0, 63)] : index
-          %l = view.load %cand_v[%rr] : view<64xf32> -> f32
-          %d = scalar.subf %l, %m : f32
-          %ds = scalar.mulf %d, %inv_t : f32
-          %w = scalar.expf<afn> %ds : f32
-          %added = scalar.addf %acc, %w : f32
-          %next = scf.select %done, %acc, %added : f32
-          %reached = scalar.cmpf oge, %next, %mass : f32
-          %now_done = scalar.ori %done, %reached : i1
-          scf.yield %next, %now_done : f32, i1
-        }}
-        // Counter-based uniform in [0, 1) from (seed, position of the drawn token).
-        %start32 = view.load %packets[%span, 1] : view<[%spans]x9xi32> -> i32
-        %length32 = view.load %packets[%span, 0] : view<[%spans]x9xi32> -> i32
-        %position = scalar.addi %start32, %length32 : i32
-        %golden = scalar.constant -1640531527 : i32
-        %mix_a = scalar.constant -2048144789 : i32
-        %mix_b = scalar.constant 2146121005 : i32
-        %mix_c = scalar.constant -2073254261 : i32
-        %c15_i32 = scalar.constant 15 : i32
-        %c16_i32 = scalar.constant 16 : i32
-        %c8_i32 = scalar.constant 8 : i32
-        %h0 = scalar.muli %seed, %golden : i32
-        %p0 = scalar.muli %position, %mix_a : i32
-        %h1 = scalar.xori %h0, %p0 : i32
-        %s1 = scalar.shrui %h1, %c16_i32 : i32
-        %h2 = scalar.xori %h1, %s1 : i32
-        %h3 = scalar.muli %h2, %mix_b : i32
-        %s2 = scalar.shrui %h3, %c15_i32 : i32
-        %h4 = scalar.xori %h3, %s2 : i32
-        %h5 = scalar.muli %h4, %mix_c : i32
-        %s3 = scalar.shrui %h5, %c16_i32 : i32
-        %h6 = scalar.xori %h5, %s3 : i32
-        %u24 = scalar.shrui %h6, %c8_i32 : i32
-        %uf = scalar.uitofp %u24 : i32 to f32
-        %scale24 = scalar.constant 5.9604644775390625e-08 : f32
-        %u = scalar.mulf %uf, %scale24 : f32
-        %target = scalar.mulf %u, %kept_total : f32
-        %chosen, %picked = scf.for %r = [%c0 to %k step %c1](%acc = %zero_f : f32, %pick = %big : i32) -> (f32, i32) {{
-          %rr = index.assume %r [range(%r, 0, 63)] : index
-          %l = view.load %cand_v[%rr] : view<64xf32> -> f32
-          %id = view.load %cand_i[%rr] : view<64xi32> -> i32
-          %d = scalar.subf %l, %m : f32
-          %ds = scalar.mulf %d, %inv_t : f32
-          %w = scalar.expf<afn> %ds : f32
-          %next = scalar.addf %acc, %w : f32
-          %unset = scalar.cmpi eq, %pick, %big : i32
-          %hit = scalar.cmpf ogt, %next, %target : f32
-          %take = scalar.andi %unset, %hit : i1
-          %np = scf.select %take, %id, %pick : i32
-          scf.yield %next, %np : f32, i32
-        }}
-        %fallback = view.load %cand_i[0] : view<64xi32> -> i32
-        %unset_final = scalar.cmpi eq, %picked, %big : i32
-        %sampled = scf.select %unset_final, %fallback, %picked : i32
-        scf.yield %sampled : i32
+{sampling.head_draw()}        scf.yield %sampled : i32
       }}
       scf.if %first {{
         // Other end-of-turn ids also end the turn: report the service terminal.
@@ -4253,6 +4180,29 @@ kernel.def export("g_head_select") @g_head_select(%spans: index) {{
   kernel.return
 }}
 """
+
+
+def head_rs():
+    """g_head_select_rs (DRAFT_REJECT, @llm_verify only): g_head_select with the rejection-sampling block (sampling.reject_lines)
+    after its quantile draw. Extra launch arguments: the epoch's span capacity, token capacity, context and pool, the epoch packet
+    (span flags / lengths: which rows verify a drafted position), the verifier's input ids (the drafts), the page maps and the
+    arena (the drafter's stash of q). Every row that is not a drafted position returns the plain draw."""
+    t = head()
+    subs = [('kernel.def export("g_head_select") @g_head_select(', 'kernel.def export("g_head_select_rs") @g_head_select_rs('),
+            ("} launch(%spans_arg: index, %metadata: buffer, %partials: buffer, %logits: buffer, %outputs: buffer) {",
+             "} launch(%spans_arg: index, %ep_spans_arg: index, %ep_tokens_arg: index, %ep_context_arg: index, %ep_pool_arg: index, "
+             "%metadata: buffer, %partials: buffer, %logits: buffer, %outputs: buffer, %epoch: buffer, %ids: buffer, %origins: buffer, "
+             "%arena: buffer) {\n"
+             "  %ep_spans = index.assume %ep_spans_arg [range(%ep_spans_arg, 1, 8192)] : index\n"
+             "  %ep_tokens = index.assume %ep_tokens_arg [range(%ep_tokens_arg, 1, 8192)] : index\n"
+             "  %ep_context = index.assume %ep_context_arg [range(%ep_context_arg, 16, 262144)] : index\n"
+             "  %ep_pool = index.assume %ep_pool_arg [range(%ep_pool_arg, 16, 2147483584)] : index"),
+            ("        %sampled = scf.select %unset_final, %fallback, %picked : i32\n        scf.yield %sampled : i32\n",
+             "        %sampled = scf.select %unset_final, %fallback, %picked : i32\n" + sampling.reject_lines() + "        scf.yield %rs_out : i32\n")]
+    for a, b in subs:   # a text rewrite is a contract: every site converted once, or the build stops (rules section 4)
+        assert t.count(a) == 1, f"head_rs: {a[:60]!r} found {t.count(a)} times in head()"
+        t = t.replace(a, b)
+    return t
 
 
 def base_vocab():
@@ -6385,6 +6335,9 @@ if __name__ == "__main__":
         parts.append(mv(fmt, K, R=R, TG=TG, swiglu=sw, suffix=f"_r{R}"))
     parts += [NORMS, ROW_SCALE, qk_rope(), attention().replace("%not_uniform = scalar.xori %uniform, %true : i1", "%not_uniform = scalar.ori %uniform, %true : i1") if NO_FLASH else attention(),
               head(), head_mv(1, head_fmt), head_mv(4, head_fmt)]
+    if sampling.REJECT:
+        assert (gen_draft.DRAFT or {}).get("kind") == "dflash", "DRAFT_REJECT: the DFlash2 drafter's chain writes q (draft/gen_dflash.py)"
+        parts.append(head_rs())
     if FUSED_Q:
         parts.append(split_qgate(QH, D))
     if SWA_ROPE:

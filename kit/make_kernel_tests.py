@@ -5329,6 +5329,8 @@ if True:   # coverage: a case for every kernel the package launches
         kt_section((_k, "g_quant_q8") if _m["q8"] else (_k,), lambda: _cover(_k, _m))
     import ktest_spec  # noqa: E402  speculative-decoding bookkeeping (token info, spec rows / acceptance, the MTP drafter's kernels)
     cases += ktest_spec.cases(_pkg_llm_text(), save, np.random.default_rng(13), KS)
+    import ktest_couple  # noqa: E402  coupled / sampled drafts (HRX-like draft-1129): chain vs target draw, the verifier's record form, rejection rows
+    cases += ktest_couple.cases(_pkg_llm_text(), save, np.random.default_rng(1129), KS, cfg)
     _todo = pkg_launched() - cases_launched()
     _brng = np.random.default_rng(17)
     import ktest_more  # noqa: E402  norms, MoE router / combine / inputs, the Gemma 4 assistant's kernels, read off the package's kernels
