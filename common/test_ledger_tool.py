@@ -135,6 +135,15 @@ def main():
             case(f"{bad!r}: MISSING ({why})", rc == 1 and why in out)
         p = w("q211.sh", CARD.replace("all ([0-9.]+)", "all [0-9.]+"))
         case("a result regex without a capture group: MISSING", cli("probe-card", "check", p)[0] == 1)
+        # Recurrence: HRX-like q301r3 (11-30) captured '(\S+)', read the word KEEP-TIE and the window judged a passing step ERROR.
+        for cap in (r"(\S+)", r"(.*)", r"(\w+)", r"([A-Z-]+)"):
+            p = w("q212.sh", CARD.replace("all ([0-9.]+)", "all " + cap))
+            rc, out = cli("probe-card", "check", p)
+            case(f"a result capture {cap!r} that can match a word: MISSING", rc == 1 and "numeric" in out)
+        for cap in (r"([0-9.]+)", r"([0-9]+)", r"(-?[0-9.]+)", r"([-+0-9.]+)", r"(-?\d+)", r"([01])", r"(\d)"):
+            p = w("q213.sh", CARD.replace("all ([0-9.]+)", "all " + cap))
+            rc, out = cli("probe-card", "check", p)
+            case(f"a numeric result capture {cap!r}: PROBE: OK", rc == 0)
         q199 = w("q199.sh", "#!/bin/bash\n")
         q1f = w("q1_flash.sh", "#!/bin/bash\n")
         gl2 = w("gf2.sha256", hashlib.sha256(b"#!/bin/bash\n").hexdigest() + "  q199.sh\n")

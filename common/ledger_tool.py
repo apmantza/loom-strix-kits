@@ -276,6 +276,54 @@ def preflight(step, log, exclude=frozenset(), exclude_note=None, grandfather=Non
     return probs, notes
 
 
+NUMERIC_CHARS = frozenset("0123456789.+-eE")
+
+
+def numeric_capture(rx):
+    """True when the one capture group of rx can match only characters of a number (admits known-good forms; anything the walk
+    does not recognize fails). Recurrence: HRX-like q301r3 (11-30) captured '(\\S+)', read KEEP-TIE, and the window called a
+    passing step ERROR."""
+    from re import _constants as C, _parser as P
+
+    def ok_items(items):
+        for op, av in items:
+            if op is C.LITERAL:
+                if chr(av) not in NUMERIC_CHARS:
+                    return False
+            elif op is C.IN:
+                for iop, iav in av:
+                    if iop is C.LITERAL and chr(iav) in NUMERIC_CHARS:
+                        continue
+                    if iop is C.RANGE and all(chr(c) in NUMERIC_CHARS for c in range(iav[0], iav[1] + 1)):
+                        continue
+                    if iop is C.CATEGORY and iav is C.CATEGORY_DIGIT:
+                        continue
+                    return False
+            elif op in (C.MAX_REPEAT, C.MIN_REPEAT, C.POSSESSIVE_REPEAT):
+                if not ok_items(av[2]):
+                    return False
+            else:
+                return False
+        return True
+
+    def find(items):
+        for op, av in items:
+            if op is C.SUBPATTERN and av[0] is not None:
+                return av[3]
+            sub = av[2] if op in (C.MAX_REPEAT, C.MIN_REPEAT, C.POSSESSIVE_REPEAT) else av[3] if op is C.SUBPATTERN else None
+            if sub is not None:
+                g = find(sub)
+                if g is not None:
+                    return g
+        return None
+
+    try:
+        g = find(P.parse(rx))
+    except Exception:
+        return False
+    return g is not None and ok_items(g)
+
+
 def card(step):
     """(fields, problems) of the probe-card lines: predict (metric, lo, hi), kill, budget minutes, bound, compiler, result regex,
     result file"""
@@ -365,6 +413,9 @@ def card_tagged(step):
         try:
             if re.compile(f["result"]).groups != 1:
                 probs.append(f"result regex needs exactly one capture group: {f['result']!r}")
+            elif not numeric_capture(f["result"]):
+                probs.append(f"result regex's capture group must match only a numeric literal (digits, '.', '+', '-', 'e'; "
+                             f"verdict compares it with the prediction): {f['result']!r}")
         except re.error as e:
             probs.append(f"result regex does not compile ({e}): {f['result']!r}")
     return f, list(probs)
