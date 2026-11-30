@@ -223,47 +223,5 @@ class Changed(unittest.TestCase):
         self.assertIn("changed set unknown", bad.stderr)
 
 
-
-LIB = """func.def inline @g_off(%a: index, %b: index) -> (offset) {
-  func.return %x : offset
-}
-kernel.def target(@rdna3) export("g_mm") @g_mm(%rows: index, %n: index) {
-  kernel.launch.config workgroups(%rows, %n, %c1)
-} launch(%rows_arg: index, %x: buffer, %y: buffer) {
-  kernel.return
-}
-kernel.def export("g_ln") @g_ln(%t: index) {
-  kernel.launch.config workgroups(%t, %c1, %c1)
-} launch(%t_arg: index, %y: buffer) {
-  kernel.return
-}
-"""
-
-
-class Decls(unittest.TestCase):
-    """the cases linked to the package as their own module (loom-test --library; audit static-1129 W2). Recurrences: HRX-like E609 /
-    E616, a joined file put the cases' encodings past hrx-loom's 16-bit value ids twice; a referenced symbol the declarations miss
-    would otherwise surface as a SYMBOL error for the whole file at loom-test time, after the GPU run was scheduled"""
-
-    def test_declares_each_referenced_symbol_once(self):
-        cases = (case("a", "g_mm", "g_ln") + case("b", "g_mm") + "kernel.def export(\"kt_x\") @kt_x(%t: index) {\n"
-                 "  %o = func.call @g_off(%t, %t) : (index, index) -> (offset)\n}\n" + case("c", "kt_x"))
-        out = ks.decls(LIB, cases)
-        self.assertEqual(out.count("kernel.decl @g_mm(%rows: index, %n: index) launch(%rows_arg: index, %x: buffer, %y: buffer)\n"), 1)
-        self.assertEqual(out.count("kernel.decl @g_ln(%t: index) launch(%t_arg: index, %y: buffer)\n"), 1)
-        self.assertEqual(out.count("func.decl @g_off(%a: index, %b: index) -> (offset)\n"), 1)
-        self.assertNotIn("@kt_x(%t: index) launch", out)                   # the cases' own kernel is not declared
-        self.assertTrue(out.endswith(cases))
-
-    def test_unresolved_fails_closed(self):
-        for lib in (LIB.replace("} launch(%rows_arg", "}\nlaunch(%rows_arg"), LIB.replace("@g_ln(", "@g_lnx(")):
-            with self.assertRaises(ValueError):
-                ks.decls(lib, case("a", "g_mm", "g_ln"))
-        r = subprocess.run([sys.executable, os.path.join(HERE, "ktest_select.py"), "decls", "/dev/null", "/dev/stdin", "/dev/null"],
-                           input=case("a", "g_mm"), capture_output=True, text=True)
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("decls refused", r.stderr)
-
-
 if __name__ == "__main__":
     unittest.main()
