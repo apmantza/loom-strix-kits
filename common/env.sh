@@ -9,7 +9,9 @@ lsk_load() {   # KIT
   KIT=${1:?kit name (a directory under kits/)}; KD=$LSK/kits/$KIT
   [ -f "$KD/kit.env" ] || die "no kit manifest $KD/kit.env"
   local e=${LSK_ENV:-$HOME/.config/loom-strix-kits/env}
+  local caller_venv=${VENV:-}   # a caller's VENV wins over the machine env's (HRX-like E880: VENV=.venv-030 ktest ran 0.2.0)
   set -a; [ -f "$e" ] && . "$e"; . "$KD/kit.env"; set +a
+  [ -n "$caller_venv" ] && VENV=$caller_venv
   # a quant variant (kits/<kit>/variants/<name>/: its own pins.json and config.json) replaces the kit's weights and config
   if [ -n "${KIT_VARIANT:-}" ]; then
     [ -d "$KD/variants/$KIT_VARIANT" ] || die "no variant $KD/variants/$KIT_VARIANT"
