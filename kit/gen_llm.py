@@ -4875,7 +4875,7 @@ def mv_name(fmt, kval, sw, n, TG, iq=False):
         # int8 variants: a row's arithmetic does not depend on R (explicit ops, explicit butterfly), so the 8/16-token
         # kernels take more rows per workgroup (fewer activation reloads; mv_rows.iq_r). sw 3 (SWMIX_EPI's silu store)
         # keeps the single-weight kernel's rows, so its grid is the separate up matvec's.
-        R = iq_r(nv, kval, TG, False if sw == 3 else sw)
+        R = iq_r(nv, kval, TG, False if sw == 3 else sw, fmt=fmt)
         USED_MVQ.add((fmt, kval, sw, R, TG))
         return base + "_q8" + (f"_r{R}" if R != 16 else "")
     if R == 16:
@@ -6522,6 +6522,11 @@ if __name__ == "__main__":
         _n = sum(1 for _b in re.split(r"(?m)^(?=kernel\.def )", text) if _b.startswith("kernel.def") and MV_SCHED_POL + " {" in _b)
         print(f"MV_SCHED={MV_SCHED_D}:{MV_SCHED_U}: pipeline({MV_SCHED_D}) unroll({MV_SCHED_U}) schedule(recurrence) on {_n} kernels "
               f"(single-weight matvec row loops, R > {MV_SCHED_D * MV_SCHED_U})", file=sys.stderr)
+    import mv_rows   # MV_ROWS_TABLE (HRX-like E800, open A/B): every line must reach a launch; the log names what it applied
+    if mv_rows.TABLE:
+        if mv_rows.unused_rows():
+            sys.exit(f"MV_ROWS_TABLE={os.environ['MV_ROWS_TABLE']}: no launch matches " + "; ".join(mv_rows.unused_rows()))
+        print(f"MV_ROWS_TABLE={os.environ['MV_ROWS_TABLE']}: {len(mv_rows.TABLE)} lines applied", file=sys.stderr)
     if os.environ.get("LAST_Q", "0") not in ("", "0", "false", "no", "off"):   # HRX-like E661 (kit/last_q.py): A/B open (q244); unset: unchanged
         # the last attention layer's flash kernels read only the tiles holding a selected span's last token (exact); on the
         # final text, so its fail-closed check sees every kernel the served program launches after them
