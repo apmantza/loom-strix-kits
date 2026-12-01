@@ -396,6 +396,23 @@ def main():
         rc, out = cli("--ledger", bad, "owed")
         case("an owed list with spaces in a target: exit 2", rc == 2 and "not in a known form" in out)
 
+        # refuted packages. Recurrence (HRX-like E963): a test's arm defaulted to a package with known defects (pkg-d29r) and a
+        # default run went red on old bugs; nothing in the log said 'do not use this package'.
+        marked = w("LOG5.md", LOG + "| E20 | 11-30 | draft | DRAFT_REJECT=1 (pkg-d29r) | ktest | wrong q buffer | fixed in pkg-bad2r; "
+                   "refuted-package: pkg-d29r, pkg-d29x |\n| E21 | 12-01 | draft | `refuted-package: pkg-bad2r` quoted | - | - | note |\n")
+        rc, out = cli("--ledger", marked, "refuted", "pkg-d29r", "pkg-bad2r")
+        case(f"refuted: a marked package is named with its row, exit 1; a quoted mark marks nothing ({out.strip()[:80]})",
+             rc == 1 and "pkg-d29r refuted by E20" in out and "pkg-bad2r" not in out and "REFUTED: 1" in out)
+        rc, out = cli("--ledger", marked, "refuted", "pkg-d29")
+        case("refuted: a name is matched whole (pkg-d29 is not pkg-d29r)", rc == 0 and "REFUTED: 0" in out)
+        rc, out = cli("--ledger", marked, "refuted", "pkg-d29x")
+        case("refuted: every name in a comma list is marked", rc == 1 and "pkg-d29x refuted by E20" in out)
+        bad = w("LOG6.md", LOG + "| E22 | 12-01 | draft | x | y | z | refuted-package: the d29r package |\n")
+        rc, out = cli("--ledger", bad, "refuted", "pkg-bad2r")
+        case("refuted: a mark not in the known form: exit 2 whatever it names (fail closed)", rc == 2 and "not in a known form" in out)
+        rc, out = cli("--ledger", logp, "refuted", "pkg-d29r")
+        case("refuted: a log with no mark: REFUTED: 0, exit 0", rc == 0 and "REFUTED: 0" in out)
+
         # archive. Recurrence: a log trimmed to its active rows (closed rows moved to an archive file) would let a refuted lever
         # be re-queued as new, and would report a ported win as still owed once the owed row and its port sat in different files.
         rows = LOG.split("\n")

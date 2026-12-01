@@ -39,6 +39,11 @@ Owed ports (a kept win that must still be carried to other targets): the row car
 without spaces, ended by ';', '|', '(', ')' or a sentence end); a later row carries `ported: ID target[, target]` or
 `dropped: ID target <why>`. Text inside backticks is ignored, so the syntax can be quoted.
 
+Refuted packages (a built package a test or bench must not use as an arm or a reference): a row carries
+`refuted-package: NAME[, NAME]` (package directory names, without spaces). Recurrence (HRX-like E963): test_draft_couple's reject arm
+defaulted to pkg-d29r, a package with known defects (E871 / E872), and a default run went red on old bugs; the log's loss words
+cannot say it (they matched 0 of pkg-d29r's 18 rows and 8 of live pkg-bad2r's 39), so the mark is explicit.
+
 Subcommands and verdict lines (exit 0 ok, 1 refused / outside / owed, 2 usage or unreadable input):
   preflight STEP            LEDGER: PREFLIGHT_OK | PREFLIGHT_REFUSED   every row naming one of the step's terms with a loss word
                             must be cited in prior: or answered by changed:. Terms: the step's switches (NAME=value tokens in
@@ -62,11 +67,13 @@ Subcommands and verdict lines (exit 0 ok, 1 refused / outside / owed, 2 usage or
   verdict STEP [RESULT]     VERDICT: INSIDE | OUTSIDE                 RESULT: a file (the header's result regex, last match) or a
                             number; default the header's result-file. OUTSIDE: debug the measurement before believing it.
   owed                      OWED: N                                   kept wins with targets no later row marked ported / dropped
+  refuted NAME...           REFUTED: N                                the names a `refuted-package:` mark lists (exit 1 when N > 0;
+                                                                      a mark not in the known form: exit 2, whatever it names)
 --grandfather-list FILE (preflight, probe-card): steps written before the checks, pinned by content, in sha256sum format
 ('<sha256>  <step file name>', one per line; '#' comments). A step passes with a note only when its file name is listed and its
 content still hashes to the listed sha256: a listed step rewritten in place is checked like a new one (HRX-like C16 verify r3: a
 digit-run cut let 'q1_flash.sh' skip both checks). A list that cannot be read or has a malformed line: exit 2, never a skip.
-usage: ledger_tool.py [--ledger LOG.md [--ledger ARCHIVE.md]] [--id REGEX] [--result-from K] {preflight,probe-card check,compiler-check,verdict,owed} ..."""
+usage: ledger_tool.py [--ledger LOG.md [--ledger ARCHIVE.md]] [--id REGEX] [--result-from K] {preflight,probe-card check,compiler-check,verdict,owed,refuted} ..."""
 import argparse
 import hashlib
 import os
@@ -501,6 +508,24 @@ def owed(log):
     return items, probs
 
 
+def refuted(log, names):
+    """(hits {name: [ids]}, problems): the rows whose `refuted-package:` mark lists each name; a mark not in the known form is a
+    problem (it may name one of them: fail closed)"""
+    hits, probs = {}, []
+    tok = r"((?:[^;|()`.]|\.(?!\s|$))*)"
+    for e in log.order:
+        text = re.sub(r"`[^`]*`", "", log.rows[e][0])
+        for m in re.finditer(r"\brefuted-package:\s*" + tok + END, text):
+            ts = [t.strip() for t in m.group(1).split(",")]
+            if not all(TARGET.match(t) for t in ts):
+                probs.append(f"{e}: refuted-package: list not in a known form (names without spaces, comma-separated): {m.group(0)!r}")
+                continue
+            for t in ts:
+                if t in names:
+                    hits.setdefault(t, []).append(e)
+    return hits, probs
+
+
 def lint_table(path):
     """{kernel: {column: float or None}} from kernel_lint's saved stdout (PATH, or the one file in a directory that holds its
     header); raises ValueError on no header, a kernel twice, or a row that does not split into the header's columns"""
@@ -654,6 +679,8 @@ def main(argv=None):
     p.add_argument("step")
     p.add_argument("result", nargs="?")
     sub.add_parser("owed")
+    p = sub.add_parser("refuted")
+    p.add_argument("names", nargs="+", help="package directory names")
     a = ap.parse_args(argv)
     try:
         if a.cmd == "probe-card":
@@ -695,6 +722,14 @@ def main(argv=None):
             ex = switches_of_file(a.exclude_switches_from) if a.exclude_switches_from else set()
             probs, notes = preflight(a.step, log, ex, None, a.grandfather, a.switch_var)
             return report(probs, notes)
+        if a.cmd == "refuted":
+            hits, probs = refuted(log, set(a.names))
+            for n in sorted(hits):
+                print(f"  {n} refuted by {', '.join(hits[n])}: {log.rows[hits[n][-1]][2][:90]}")
+            for x in probs:
+                print("REFUTED PROBLEM " + x)
+            print(f"REFUTED: {len(hits)}")
+            return 2 if probs else (1 if hits else 0)
         items, probs = owed(log)
         for e, ts, what in items:
             print(f"  {e} -> {', '.join(ts)}: {what[:90]}")
