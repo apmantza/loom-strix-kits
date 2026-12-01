@@ -1,6 +1,6 @@
 {
  "_doc": "What this kit was built and measured with. common/fetch.py downloads and verifies these; common/fresh.py compares them with upstream.",
- "hrx_loom": "0.2.0",
+ "hrx_loom": "0.3.0",
  "files": [
   {
    "repo": "unsloth/Qwen3.8-27B-GGUF",
