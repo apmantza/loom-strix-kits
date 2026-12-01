@@ -116,6 +116,11 @@ def main():
     for n in K0:
         if n not in flash2_n.KERNELS and ("flash2" in n):
             check(K0[n] == K1[n], f"scope: {n} unchanged")
+    # gen_llm's own final text has no target clause on the gfx11 kernels (build.py writes it): the same rewrite there (c41 build 1
+    # stopped on 'FLASH2_N: 0 gfx11 kernels named g_attention_flash2' with a package-text-only regex)
+    tl = lambda s: s.replace('kernel.def target(@rdna3) export("g_attention_flash2', 'kernel.def export("g_attention_flash2')
+    u, err = run(tl(base), "1")
+    check(u is not None and u == tl(out1), f"forms: the target-less gen_llm text gets the same rewrite ({err})")
     # parts compose: nomask then stage8 == 1
     a, _ = run(base, "nomask")
     b, _ = run(a, "stage8") if a else (None, None)

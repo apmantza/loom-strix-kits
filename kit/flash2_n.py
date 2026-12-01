@@ -173,7 +173,8 @@ def stage8(L, name):
 
 
 def _kernel(text, name):
-    m = list(re.finditer(r'(?ms)^kernel\.def target\(@rdna3\) export\("' + name + r'"\) @' + name + r"\(.*?^\}\n", text))
+    # gen_llm's final text has no target clause yet (build.py writes target(@rdna3) and the rdna4 twins); a package's text has it
+    m = list(re.finditer(r'(?ms)^kernel\.def (?:target\(@rdna3\) )?export\("' + name + r'"\) @' + name + r"\(.*?^\}\n", text))
     if len(m) != 1:
         sys.exit(f"FLASH2_N: {len(m)} gfx11 kernels named {name}, want 1")
     return m[0]
