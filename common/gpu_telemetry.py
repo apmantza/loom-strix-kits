@@ -19,6 +19,14 @@ busy CPU of everything except --pid PID (the bench's own server, or a step scrip
 /proc scan costs ~12 ms); a process born and gone inside one 0.1 s sample is missed, its CPU then counted when its parent reaps it
 (cutime).
 A summary flags CONTAMINATED when that other CPU exceeds --cpu-max cores (default 2) in more than 10 % of the samples.
+Who (HRX-like E965 / E967: two timing windows were lost to other CPU before the cause, another session's periodic `gcloud` / `gh`
+starts, was found by hand; the flag named no process): while a sample's other CPU exceeds record's --cpu-max (default 2), the
+recorder reads every process's utime + stime (one /proc scan, ~6 ms on ~660 processes; only in flagged samples, so a quiet run pays
+nothing) and writes, for a sample with an earlier scan at most MAX_SCAN_GAP s before (its base), the top TOP_PROCS
+processes by comm in % of one core into a 13th column ('gcloud:120,gh:30'; --pid's tree is not listed). The CONTAMINATED line then
+names the top 3 over the flagged samples with their mean cores and share of the flagged other CPU, plus the unattributed share:
+the first sample of each burst (no scan within MAX_SCAN_GAP), a process born and gone between two scans, and samples above the summary's
+--cpu-max but below record's (a file recorded before 12-01 has no 13th column: 'processes unknown').
 
 Other GPU clients (HRX-like E631: served dispatches ran 1.2-1.8x slow on some nights with memory-placement leads refuted, and busy %
 cannot say whose work it was): the recorder snapshots, at start, every CLIENT_PERIOD s and on SIGTERM, every amdgpu DRM client's
@@ -34,8 +42,8 @@ Not seen: a GPU client (DRM or KFD) that opens and exits entirely between two sn
 for tests); graphics clients of root or another user are unreadable, counted in 'unreadable N' but not attributed, and the flag
 does not refuse on them; a child of the server sharing its DRM client would read as another client (loom-serve does not fork today).
 
-usage: gpu_telemetry.py [--root DIR] record OUT.tsv [--pid PID]   runs until killed; one line per sample:
-           t busy power_w clock_ghz temp_c fclk_mhz mclk_mhz socclk_mhz cpu_tctl_c load1 cpu_pct other_cpu_pct
+usage: gpu_telemetry.py [--root DIR] record OUT.tsv [--pid PID] [--cpu-max CORES]   runs until killed; one line per sample:
+           t busy power_w clock_ghz temp_c fclk_mhz mclk_mhz socclk_mhz cpu_tctl_c load1 cpu_pct other_cpu_pct top_other
            (a column the machine does not expose is empty; the first sample's CPU columns are empty: they are deltas)
        gpu_telemetry.py [--root DIR] summary OUT.tsv [LABEL] [--cpu-max CORES] [--gpu-max PCT]   medians and p10 / p90 over the samples with
            busy >= 50 %, the busy share, and the CPU line (`cpu: unknown` for a file recorded without CPU columns); the clock
@@ -176,6 +184,41 @@ def cpu_columns(prev, cur, tck=100):
     return f"{pct:.0f}", f"{other:.0f}"
 
 
+TOP_PROCS = 5        # processes per scanned sample in the top_other column (bounded output)
+MAX_SCAN_GAP = 0.5   # s: a scan older than this is no baseline (the gap's processes would be mixed into one sample)
+
+
+def proc_ticks(root="/", exclude=None):
+    """(time, {pid: (comm, utime + stime)}) of every process but exclude's (a Tree or a pid); a process gone mid-scan is skipped"""
+    proc = os.path.join(root, "proc")
+    ex = exclude.members if isinstance(exclude, Tree) else {int(exclude)} if exclude else set()
+    out = {}
+    for x in os.listdir(proc):
+        if not x.isdigit() or int(x) in ex:
+            continue
+        try:
+            st = open(f"{proc}/{x}/stat").read()
+            fs = st[st.rindex(")") + 2:].split()
+            out[int(x)] = (st[st.index("(") + 1:st.rindex(")")], int(fs[11]) + int(fs[12]))
+        except (OSError, ValueError, IndexError):
+            continue
+    return time.time(), out
+
+
+def proc_top(prev, cur, tck=100, n=TOP_PROCS):
+    """the top_other column between two proc_ticks() scans: 'comm:pct,...' (% of one core, summed by comm, highest first);
+    '' without a baseline (none, or older than MAX_SCAN_GAP). A pid new since prev counts from 0 (born inside the interval)."""
+    if prev is None or not 0 < cur[0] - prev[0] <= MAX_SCAN_GAP:
+        return ""
+    dt, by = cur[0] - prev[0], {}
+    for p, (comm, ticks) in cur[1].items():
+        d = ticks - prev[1].get(p, (comm, 0))[1]
+        if d > 0:
+            c = re.sub(r"[^\w.+-]", "_", comm) or "?"   # the column's separators (',' ':' tab) never come from a comm
+            by[c] = by.get(c, 0) + 100.0 * d / tck / dt
+    return ",".join(f"{c}:{v:.0f}" for c, v in sorted(by.items(), key=lambda kv: -kv[1])[:n])
+
+
 def sample(busy, power, freq, temp, clocks, tctl, cpu=("", "", "")):
     ex = "\t".join(opt(active_mhz, c) for c in clocks) + "\t" + (opt(lambda p: f"{read(p) / 1e3:.0f}", tctl) if tctl else "")
     return (f"{time.time():.2f}\t{read(busy)}\t{read(power) / 1e6:.1f}\t{read(freq) / 1e9:.3f}\t{read(temp) / 1e3:.0f}\t{ex}\t"
@@ -245,11 +288,11 @@ def snapshot(f, root, pid):
     f.write(json.dumps(d, sort_keys=True) + "\n")
 
 
-def record(out, root="/", period=0.1, pid=None):
+def record(out, root="/", period=0.1, pid=None, cpu_max=2.0):
     busy, power, freq, temp = paths(root)
     clocks, tctl = extra_paths(root)
     tck = os.sysconf("SC_CLK_TCK")
-    prev = None
+    prev, scan = None, None
     pid = Tree(root, pid) if pid else None
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))   # the callers' `kill $TEL`: leave through the final client snapshot
     with open(out, "w", buffering=1) as f, open(clients_path(out), "w", buffering=1) as cf:
@@ -267,6 +310,14 @@ def record(out, root="/", period=0.1, pid=None):
                     prev = cur
                 except (OSError, ValueError, IndexError):
                     cpu = ("", "", "")
+                top = ""
+                if cpu[2] and float(cpu[2]) > 100.0 * cpu_max:   # flagged: who (one scan; the last flagged sample's is the base)
+                    try:
+                        new = proc_ticks(root, pid)
+                        top, scan = proc_top(scan, new, tck), new
+                    except OSError:
+                        scan = None
+                cpu = cpu + (top,)
                 try:
                     f.write(sample(busy, power, freq, temp, clocks, tctl, cpu))
                 except OSError:
@@ -377,7 +428,23 @@ def cpu_line(rows, label, cpu_max):
     flag = "CONTAMINATED" if share > CONTAMINATED_SHARE else "clean"
     return (f"  cpu {label}: {flag}: other CPU (beside the server) median {statistics.median(oth):.2f} cores (p90 {q(oth, 0.9):.2f}), "
             f"> {cpu_max:g} cores in {share:.0%} of samples (flag above {CONTAMINATED_SHARE:.0%}); load1 median "
-            f"{statistics.median(load):.2f} (max {max(load):.2f})")
+            f"{statistics.median(load):.2f} (max {max(load):.2f})" + (who_line(rows, cpu_max) if flag == "CONTAMINATED" else ""))
+
+
+def who_line(rows, cpu_max, n=3):
+    """'; top other CPU in flagged samples: comm C cores (S %), ...; unattributed U %' over the samples above cpu_max (the
+    top_other column; a file without it: 'processes unknown')"""
+    flagged = [r for r in rows if len(r) >= 12 and r[11] and float(r[11]) > 100.0 * cpu_max]
+    if not any(len(r) >= 13 for r in rows):
+        return "; processes unknown (recorded without the top_other column)"
+    total, by = sum(float(r[11]) for r in flagged), {}
+    for r in flagged:
+        for item in (r[12].split(",") if len(r) >= 13 and r[12] else []):
+            c, v = item.rsplit(":", 1)
+            by[c] = by.get(c, 0.0) + float(v)
+    top = sorted(by.items(), key=lambda kv: -kv[1])[:n]
+    named = ", ".join(f"{c} {v / 100 / len(flagged):.2f} cores ({v / total:.0%})" for c, v in top) or "none"
+    return f"; top other CPU in flagged samples: {named}; unattributed {max(0.0, 1 - sum(by.values()) / total):.0%}"
 
 
 def main(argv):
@@ -401,7 +468,7 @@ def main(argv):
                 gpu_max = float(v)
     try:
         if len(argv) >= 2 and argv[0] == "record":
-            record(argv[1], root, pid=pid)
+            record(argv[1], root, pid=pid, cpu_max=cpu_max)
         elif len(argv) >= 2 and argv[0] == "summary":
             return summary(argv[1], argv[2] if len(argv) > 2 else "", cpu_max, gpu_max)
         elif argv[:1] == ["temp"]:

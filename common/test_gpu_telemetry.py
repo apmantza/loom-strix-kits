@@ -104,7 +104,7 @@ with tempfile.TemporaryDirectory() as root:
     fake_sysfs(root, k10temp=False)
     tsv, rows = recorded(root)
     case("record without k10temp: GPU columns and clocks, Tctl empty, CPU columns still at 9-11 (fixed positions)",
-         rows and rows[0][1:8] == ["100", "85.0", "2.150", "54", "1600", "4000", "400"] and rows[0][8] == "" and len(rows[0]) == 12
+         rows and rows[0][1:8] == ["100", "85.0", "2.150", "54", "1600", "4000", "400"] and rows[0][8] == "" and len(rows[0]) == 13
          and rows[0][9] == "9.40")
     rc, out, _ = run("summary", tsv)
     case("summary without Tctl: clocks shown, no 'cpu .. C' part", rc == 0 and "fclk 1600.00" in out and " C\n" not in out.split("fclk")[1].split("\n")[0] + "\n")
@@ -161,7 +161,7 @@ with tempfile.TemporaryDirectory() as root:
     p.kill(); p.wait()
     rows = [l.rstrip("\n").split("\t") for l in open(t)]
     case("record: first sample's CPU columns empty, a later one shows the /proc/stat delta (1 core = 100 %)",
-         rows[0][10:] == ["", ""] and ["100", "100"] in [r[10:] for r in rows])
+         rows[0][10:12] == ["", ""] and ["100", "100"] in [r[10:12] for r in rows])
 
 # The step's own processes are not 'other' (HRX-like E775: q255's harness, a run of short hsaco_run processes started by the step
 # script, read CPU-CONTAMINATED (p90 27.8 cores) and GPU-CONTAMINATED (its last hsaco_run's KFD entry, pid gone by the final
@@ -192,13 +192,90 @@ def own_tree_run(root, ppid):
 
 with tempfile.TemporaryDirectory() as root:
     rows, out = own_tree_run(root, 4242)
-    case("own tree: a child of --pid burning the CPU is not other CPU", ["100", "0"] in [r[10:] for r in rows]
-         and ["100", "100"] not in [r[10:] for r in rows])
+    case("own tree: a child of --pid burning the CPU is not other CPU", ["100", "0"] in [r[10:12] for r in rows]
+         and ["100", "100"] not in [r[10:12] for r in rows])
     case("own tree: a child of --pid that exited is not another KFD client", "  gpu h: clean" in out)
 with tempfile.TemporaryDirectory() as root:
     rows, out = own_tree_run(root, 1)                                   # control: the same process, not under --pid
-    case("own tree control: an unrelated process is other CPU and a KFD client", ["100", "100"] in [r[10:] for r in rows]
+    case("own tree control: an unrelated process is other CPU and a KFD client", ["100", "100"] in [r[10:12] for r in rows]
          and "GPU-CONTAMINATED" in out)
+
+# Who the other CPU was (HRX-like E965 / E967: q340 read CPU-CONTAMINATED in two windows on a machine where nothing was built or
+# tested; the cause, another session's `gcloud cloud-shell ssh` and `gh` pollers starting every 30-120 s, was found by asking that
+# session, E968; the CONTAMINATED line named no process). Flagged samples carry the top processes (13th column, % of one core by
+# comm); the CONTAMINATED line names the top 3 over the flagged samples only.
+def who_tsv(path, named_first=True):
+    """85 quiet samples (cron at 0.45 cores, below the flag) + 15 flagged at 4 cores: gcloud 3, gh 0.6, bash 0.2 cores; the first
+    flagged sample has no column (the first of a burst has no earlier scan)"""
+    base = "1.0\t100\t85.0\t2.150\t90\t1600\t4000\t400\t70\t3.0\t"
+    with open(path, "w") as f:
+        for _ in range(85):
+            f.write(base + "150\t50\tcron:45\n")
+        for i in range(15):
+            f.write(base + "500\t400\t" + ("" if i == 0 else "gcloud:300,gh:60,bash:20") + "\n")
+
+
+with tempfile.TemporaryDirectory() as root:
+    t = os.path.join(root, "w.tsv")
+    who_tsv(t)
+    rc, out, _ = run("summary", t, "q340")
+    line = ([l for l in out.splitlines() if l.startswith("  cpu q340: ")] or [""])[0]
+    case("who: CONTAMINATED names the top processes over the flagged samples, mean cores and share of the flagged other CPU",
+         line.startswith("  cpu q340: CONTAMINATED") and "top other CPU in flagged samples: gcloud 2.80 cores (70%), "
+         "gh 0.56 cores (14%), bash 0.19 cores (5%)" in line)
+    case("who: a process busy only in clean samples is not named (cron at 0.45 cores below the flag)", "cron" not in line)
+    case("who: the flagged other CPU no scan attributed is reported (first sample of a burst)", "unattributed 11%" in line)
+    rc, out, _ = run("summary", t, "q340", "--cpu-max", "5")
+    case("who: a clean line names nobody (bounded output)", "  cpu q340: clean" in out and "gcloud" not in out)
+    tsv_rows(t, [50] * 85 + [400] * 15)      # recorded before the column existed (12 columns)
+    rc, out, _ = run("summary", t, "old")
+    case("who: a CONTAMINATED file without the column says processes unknown, never 'none'",
+         "cpu old: CONTAMINATED" in out and "processes unknown" in out)
+
+case("proc_top: % of one core by comm between two scans, highest first; a pid new since the base counts from 0",
+     gt.proc_top((10.0, {1: ("gcloud", 100), 2: ("gh", 50)}), (10.5, {1: ("gcloud", 150), 2: ("gh", 55), 3: ("gcloud", 10), 4: ("x y,z", 20)}), 100)
+     == "gcloud:120,x_y_z:40,gh:10")
+case("proc_top: a base older than MAX_SCAN_GAP is no base (the gap's work is not one sample's)",
+     gt.proc_top((10.0, {1: ("builder", 0)}), (10.0 + gt.MAX_SCAN_GAP + 0.1, {1: ("builder", 300)}), 100) == "")
+case("proc_top: no base -> empty", gt.proc_top(None, (1.0, {1: ("a", 5)}), 100) == "")
+
+
+def burning_run(root, cpu_max="0.5"):
+    """record --pid 4242 --cpu-max 0.5 for ~1 s while the fake /proc advances: 1.8 cores busy of 2 CPUs, the server 0.5, gcloud 1.0"""
+    import threading
+    fake_sysfs(root)
+    stop, t0 = [], time.time()
+
+    def tick():
+        while not stop:
+            dt = time.time() - t0
+            for rel, text in (("proc/4242/stat", stat(4242, "loom-serve", 1, utime=int(50 * dt))),
+                              ("proc/5000/stat", stat(5000, "gcloud", 1, utime=int(100 * dt))),
+                              ("proc/stat", f"cpu  {int(180 * dt)} 0 0 {int(20 * dt)} 0 0 0 0 0 0\ncpu0 1 0 0 0\ncpu1 1 0 0 0\n")):
+                put(root, rel + ".tmp", text)
+                os.replace(os.path.join(root, rel + ".tmp"), os.path.join(root, rel))
+            time.sleep(0.01)
+    th = threading.Thread(target=tick)
+    th.start()
+    time.sleep(0.05)
+    out = os.path.join(root, "b.tel.tsv")
+    p = subprocess.Popen([sys.executable, TOOL, "--root", root, "record", out, "--pid", "4242", "--cpu-max", cpu_max])
+    time.sleep(1.0)
+    p.terminate(); p.wait()
+    stop.append(1); th.join()
+    return [l.rstrip("\n").split("\t") for l in open(out)]
+
+
+with tempfile.TemporaryDirectory() as root:
+    rows = burning_run(root)
+    tops = [r[12] for r in rows if len(r) >= 13 and r[12]]
+    g = [int(x.split(":")[1]) for t in tops for x in t.split(",") if x.startswith("gcloud:")]
+    case("record: flagged samples name the other process (gcloud ~100 % of a core) in the 13th column",
+         len(tops) >= 3 and g and 60 <= sorted(g)[len(g) // 2] <= 140)
+    case("record: the --pid tree is not named (the server's own CPU is not other)", not any("loom-serve" in t for t in tops))
+with tempfile.TemporaryDirectory() as root:
+    rows = burning_run(root, cpu_max="5")
+    case("record: below record's --cpu-max no scan runs (the column stays empty)", rows and all(len(r) == 13 and r[12] == "" for r in rows))
 
 # Other GPU clients beside the run (HRX-like E631: served flash2 dispatches ran 1.2-1.8x slow on some nights with memory-placement
 # leads refuted; desktop clients time-sharing the GPU are the next hypothesis, and busy % cannot say whose work it was). The
