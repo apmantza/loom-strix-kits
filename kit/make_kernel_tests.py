@@ -4363,6 +4363,63 @@ kernel.def export("test_copy_rows") @test_copy_rows(%rows: index) {
                 _skv_hnan = cases[-1]
         cases.append(negtwin(_skv_hnan, ('path("skv_f_arena_nan.npy")', 'path("skv_f_arena_neg.npy")')))
 
+    # FLASH2_N (HRX-like E859 option N, c41; kit/flash2_n.py): KTEST_F2N_REF names a reference program (live's llm.loom, a package
+    # built without the rewrite: never the candidate's own text undone, rules 4 / E760); its gfx11 g_attention_flash2 and
+    # g_attention_flash2_f16o, renamed kt_f2nref_<name>, run beside the package's on one epoch and every output element must be
+    # bit-identical. @f2n_eq: whole tiles at positions 0-63 of row 2 (tiles 0 / 16: no hot tile; 32: one hot tile ending at pos0 - 1,
+    # the n-odd boundary; 48: one hot tile ending at pos0 - 17), row 1 at 301-400 (tiles 304-384, both parities; its 3-token head and
+    # 1-token tail are the partial kernels', not launched here: those rows stay 0 on both sides), row 0 at ctx_a - 64 .. ctx_a - 17
+    # over the aliased deep pages (~95 hot tiles), then padding. Recurrence: a FLASH2_N defect the tolerance cases cannot see (an
+    # exact rewrite must be exact; EXACT end-to-end samples it only through the tokens a prompt picks): a hot-loop mask dropped on a
+    # tile that holds a masked key (the boundary), a staging slot skipped, a select or store left out of a guard.
+    # @f2n_eq_negcontrol: the reference reads Q with one element of token 20 (row 1, tile 304) moved by 1.0: the comparison must FAIL.
+    _f2n_ref = os.environ.get("KTEST_F2N_REF", "")
+    if _f2n_ref and not KS and 'export("g_attention_flash2_f16o")' in (_pkg_llm_text() or ""):
+        _rt = open(_f2n_ref).read()
+        _refk = []
+        for _k in ("g_attention_flash2", "g_attention_flash2_f16o"):
+            _m = re.findall(r'(?ms)^kernel\.def target\(@rdna3\) export\("' + _k + r'"\) @' + _k + r"\(.*?^\}\n", _rt)
+            assert len(_m) == 1, f"KTEST_F2N_REF={_f2n_ref}: {len(_m)} gfx11 {_k}"
+            _refk.append(_m[0].replace(f'export("{_k}") @{_k}(', f'export("kt_f2nref_{_k}") @kt_f2nref_{_k}(', 1))
+        assert "scf.if %st_live {" not in "".join(_refk), f"KTEST_F2N_REF={_f2n_ref}: the reference carries FLASH2_N's stage8 guard"
+        _fi3 = epoch_info([(2, 0, 64), (1, 301, 100), (0, ctx_a - 64, 48), (None, 0, 11)]); _ft = len(_fi3); _fqd = QH * D
+        _finfo = np.zeros((_ft, 4), np.int32); _finfo[:, :3] = _fi3
+        _fts = sorted(int(_finfo[s, 1]) for s in tile_starts(_finfo))
+        assert set(_fts) >= {0, 16, 32, 48, 304, 320, ctx_a - 64}, _fts
+        _frng = np.random.default_rng(859)
+        _fq = (_frng.standard_normal((_ft, _fqd)) * 2.5).astype(np.float32); _fg = _frng.standard_normal((_ft, _fqd)).astype(np.float32)
+        _fqn = _fq.copy(); _fqn[70, 0] += 1.0
+        assert _finfo[70, 0] == 1 and 304 <= _finfo[70, 1] < 320, _finfo[70]
+        for _n, _a in (("f2n_info", _finfo), ("f2n_q", _fq), ("f2n_qn", _fqn), ("f2n_g", _fg)):
+            save(_n, _a)
+        _OT, _HT, _IT = f"tensor<{_ft}x{_fqd}xf32>", f"tensor<{_ft}x{_fqd + _PFPAD}xf16>", f"tensor<{_ft}x4xi32>"
+        _fl = lambda k, q, out, oty: (f"  kernel.launch @{k}[%t](%t, %layer, %sliding, %ctx, %pool, {q}, %g, %info, %tiles, %orig, %arena, {out}) : "
+                                      f"[index](index, index, i32, index, index, {_OT}, {_OT}, {_IT}, tensor<{_ft}xi32>, {OA}, {AA}, {oty})\n")
+        cases += _refk
+        cases.append(f"""check.case public @f2n_eq {{
+  %t = check.literal value({_ft}) : index
+  %layer = check.literal value(0) : index
+  %sliding = check.literal value(0) : i32
+  %ctx = check.literal value({ctx_a}) : index
+  %pool = check.literal value({pool_a}) : index
+  %q = check.file.read.npy path("f2n_q.npy") : {_OT}
+  %qr = check.file.read.npy path("f2n_q.npy") : {_OT}
+  %g = check.file.read.npy path("f2n_g.npy") : {_OT}
+  %info = check.file.read.npy path("f2n_info.npy") : {_IT}
+  %orig = check.file.read.npy path("f_orig_a.npy") : {OA}
+  %arena = check.file.read.npy path("f_arena_a.npy") : {AA}
+  %o = check.generate.fill value(0.0) : {_OT}
+  %or = check.generate.fill value(0.0) : {_OT}
+  %h = check.generate.fill value(0.0) : {_HT}
+  %hr = check.generate.fill value(0.0) : {_HT}
+{list_launch("%t", _ft, "%info")}{_fl("g_attention_flash2", "%q", "%o", _OT)}{_fl("kt_f2nref_g_attention_flash2", "%qr", "%or", _OT)}{_fl("g_attention_flash2_f16o", "%q", "%h", _HT)}{_fl("kt_f2nref_g_attention_flash2_f16o", "%qr", "%hr", _HT)}  check.expect.equal actual(%o) expected(%or) : {_OT}
+  check.expect.equal actual(%h) expected(%hr) : {_HT}
+  check.return
+}}
+""")
+        cases.append(negtwin(cases[-1], ('%qr = check.file.read.npy path("f2n_q.npy")', '%qr = check.file.read.npy path("f2n_qn.npy")')))
+        print(f"FLASH2_N reference: {_f2n_ref} (f2n_eq: {_ft} tokens, whole tiles at {_fts})")
+
     def _lastq_cases():
         """LAST_Q (HRX-like E661, kit/last_q.py): the served prefill chain from the epoch metadata (g_token_info, the work lists,
         g_flash_tiles_out, the f16-output flash kernels on its list) against the same chain on the full list. @lastq_crop_<x>:
