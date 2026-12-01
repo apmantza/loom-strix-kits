@@ -42,9 +42,10 @@ lsk_served() {   # the package the process on $PORT serves, as DIR/model.json; e
   echo "$d/$(basename -- "$m")"
 }
 
-lsk_up() {   # [SECONDS]: wait until $PORT answers /v1/models (default 60 s)
+lsk_up() {   # [SECONDS]: wait until $PORT lists a model on /v1/models (default 60 s)
+  # a listed model, not just a list: loom-serve answers '{"object":"list","data":[]}' while the model loads (HRX-like E904)
   local t=$((SECONDS + ${1:-60}))
-  while :; do curl -s -m 5 127.0.0.1:$PORT/v1/models | grep -q '"object":"list"' && return 0; [ $SECONDS -lt $t ] || return 1; sleep 2; done
+  while :; do curl -s -m 5 127.0.0.1:$PORT/v1/models | grep -q '"object":"model"' && return 0; [ $SECONDS -lt $t ] || return 1; sleep 2; done
 }
 
 lsk_measuring() {   # a measurement server of ours is alive (its pid file in $STATE)
