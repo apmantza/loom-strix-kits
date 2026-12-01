@@ -32,6 +32,10 @@
   with an A/A pair beside it (its pair form had a ~5 % A/A floor, E873).
 
 ## Kernels and the SDK
+- **A HIP control built from another engine's source is only a control once its schedule is checked.** Strata's 8-column Q5_K matvec
+  built with distro clang 21 waited its loads a median 6 instructions after issue at 69 VGPRs; the same source with ROCm 10.2 waited
+  24 at 96 VGPRs, and at 7 columns 42 (HRX-like E931; a likely cause of an 'invalid control' reading 1.91x, E742). Build with the
+  ROCm the engine targets and report load cover (common/load_cover.py) and VGPRs beside any timing.
 - **Loom places a pending load's consumer at its earliest legal point**; source order is not kept (E110). Keep a consumer
   late with `scf.schedule.fence`; check with common/load_events.py / load_cover.py that the wait moved.
 - **A data-dependency pin must hold for every value, NaN included**: dead padding columns read stale workspace (E123).
