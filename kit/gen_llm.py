@@ -6541,6 +6541,8 @@ if __name__ == "__main__":
         import last_rows
         text, _lr = last_rows.apply(text)
         print(f"LAST_ROWS: layer {_lr}'s q, o, gate/up and down GEMMs read row scales masked to the head's rows (K / V first)", file=sys.stderr)
+    import flash2_n   # FLASH2_N (HRX-like E859 option N, c41): A/B open (q555); on the final text (both flash2 copies); unset: unchanged
+    text = flash2_n.apply(text)
     out = os.path.join(out_dir, "model.loom")
     open(out, "w", newline="\n").write(text)
     print("wrote", out)
