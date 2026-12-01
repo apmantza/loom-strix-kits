@@ -30,8 +30,9 @@ SAMPLING = json.loads(a.sampling) if a.sampling else {}
 if not isinstance(SAMPLING, dict):
     sys.exit(f"--sampling {a.sampling!r}: want a JSON object of body fields")
 TH = {**TH, **SAMPLING}
-nonce = f"{time.time_ns() // 1000}"   # 16 digits (us since 1970) at any time this runs: this tokenizer splits digits one per token, and str(time.time())
-# has a varying number of decimals, so prompts differed by up to 4 tokens per run (HRX-like E961: q402 stopped on 81,427 vs 81,432)
+nonce = f"{time.time_ns() // 10}"   # 18 digits at any time this runs; this tokenizer splits digits one per token, and str(time.time())
+# printed 1-7 decimals, so prompts varied by up to 19 tokens (HRX-like E961: q402 stopped on 81,427). 18 characters is the old typical repr's
+# width (7 decimals): the 81,432-token profile prompt keeps its count (offline tokenizer check, E961), so steps' expected counts hold
 BIG = doc(32000)
 chars = int(a.length * 3.6)
 text, i = "", 0

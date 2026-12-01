@@ -15,4 +15,6 @@ for t in (1796112723.1, 1796112723.12345, 1796112723.123456, 1796112799.5, 17961
     widths[t] = len(eval(expr, {"time": clock}))
 if len(set(widths.values())) != 1:
     sys.exit(f"FAIL nonce width varies with the clock: {widths}")
+if set(widths.values()) != {18}:   # the width that serves the 81,432-token prompt steps expect (old typical repr, 7 decimals; E961)
+    sys.exit(f"FAIL nonce width {set(widths.values())}, want 18 (the served prompt token count depends on it)")
 print(f"PASS nonce width {set(widths.values()).pop()} at {len(widths)} clock values")
