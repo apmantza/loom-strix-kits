@@ -43,7 +43,7 @@ port = int(next(x for x in a if x.startswith("--listen=")).rsplit(":", 1)[1])
 out = next((x.split("=", 1)[1] for x in a if x.startswith("--device_profiling_output=")), None)
 class Q(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        b = b'{"object":"list","data":[{"object":"model","id":"stub"}]}'   # a listed model: lsk_up waits for one (kit 4fbddf7, HRX-like E904)
+        b = b'{"object":"list","data":[{"object":"model","id":"stub","loom":{"registration":"ready"}}]}'   # a listed, ready model: lsk_up waits for one (HRX-like E904, E984)
         self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
     def log_message(self, *_):
         pass

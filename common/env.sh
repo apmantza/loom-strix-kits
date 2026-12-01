@@ -42,10 +42,18 @@ lsk_served() {   # the package the process on $PORT serves, as DIR/model.json; e
   echo "$d/$(basename -- "$m")"
 }
 
-lsk_up() {   # [SECONDS]: wait until $PORT lists a model on /v1/models (default 60 s)
-  # a listed model, not just a list: loom-serve answers '{"object":"list","data":[]}' while the model loads (HRX-like E904)
-  local t=$((SECONDS + ${1:-60}))
-  while :; do curl -s -m 5 127.0.0.1:$PORT/v1/models | grep -q '"object":"model"' && return 0; [ $SECONDS -lt $t ] || return 1; sleep 2; done
+lsk_up() {   # [SECONDS]: wait until $PORT lists a model whose loom.registration is "ready" (default 60 s)
+  # a listed model, not just a list: loom-serve answers '{"object":"list","data":[]}' while the model loads (HRX-like E904); and a
+  # listed model is not a serving one: after a GPU reset it listed the model with registration "failed" ("GPU queue is closed") and
+  # served nothing for an hour (HRX-like E984). Only "ready" is up (fail closed: no field, or any other state, waits); "failed" returns
+  # at once with the server's error on stderr.
+  local t=$((SECONDS + ${1:-60})) b
+  while :; do
+    b=$(curl -s -m 5 127.0.0.1:$PORT/v1/models | tr -d ' \n')
+    case "$b" in *'"object":"model"'*'"registration":"ready"'*) return 0;;
+      *'"object":"model"'*'"registration":"failed"'*) echo "lsk_up: :$PORT registration failed: $(echo "$b" | grep -o '"error":{[^}]*}' | head -1)" >&2; return 1;; esac
+    [ $SECONDS -lt $t ] || return 1; sleep 2
+  done
 }
 
 lsk_measuring() {   # a measurement server of ours is alive (its pid file in $STATE)
