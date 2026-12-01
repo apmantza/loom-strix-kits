@@ -70,6 +70,18 @@
   bundles held only assembly listings), so the kernel-identity check passed every dry run and read nothing on every real one (E861 /
   E873). Before a step is queued, run each stubbed stage for real on the CPU (generation, compile, load) or on a stored real output,
   and have the dry run name the stages it stubbed.
+  A stub copied per harness drifts from the contract it fakes: a server check tightened to require a listed model passed the real
+  server and failed every copied stub that still answered an empty list; the sweep found the shared stub and missed six copies (HRX-like
+  E912 / E919). Keep one stub per faked service, and change it in the same commit as the check it must satisfy.
+- **On a hybrid (GDN / SSM) model, prefix reuse needs the client to resend history byte-identical.** A recurrent row cannot roll back,
+  so a resent prompt that differs anywhere before the cached tip (a block injected into one request and dropped from the next) reuses
+  only the last checkpoint or nothing: an agent at 208k context paid a ~17-minute prefill at ~205 tok/s, past its client's 5-minute
+  timeout, and every retry paid it again (HRX-like E913; 11 of 184 turns lost the prefix, each after an injected turn). Have clients
+  re-send injected blocks verbatim, and size client timeouts to context / prefill rate, not to decode.
+- **A proxy in front of loom-serve must cancel upstream when its client disconnects.** loom-serve cancels when its own client drops
+  (cancelled +1, generation stopped at 5 tokens); a Node proxy that listened on the request's 'close' (Node 22 fires it once the body
+  is read) never did, so timed-out retries kept the GPU busy (HRX-like E916; fixed on the response's 'close', E918). Check any proxy
+  with a 3-second client drop against the server's cancelled counter.
 
 - Timing inside a kernel on gfx11: read the shader cycle counter (`s_getreg_b32` of HW_REG_SHADER_CYCLES, id 29, 20 bits, wrap-aware
   deltas) from a `low.func` asm helper, fenced with `scf.schedule.fence`. The realtime clock (`s_sendmsg_rtn_b64` message 131)
