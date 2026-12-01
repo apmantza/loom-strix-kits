@@ -17,6 +17,8 @@
 #   OUT/<n>-<package dir name without a 'pkg-' prefix>/: start.txt env.txt env.err env.diff mem.txt server.txt run.ireeprof run.req.json
 #   run.req.err tel.tsv tel.txt events.jsonl events.err
 # usage: events_ab.sh KIT OUTDIR LENGTH PKG [PKG ...]      (OUTDIR and PKG relative to WORK, or absolute)
+#   env PROFILE_SAMPLING: a JSON object of sampling body fields for the profiled requests (profile_req.py --sampling; default greedy,
+#     which never runs the sampled head select: HRX-like c22). Printed on each run's ### line.
 #   env EXPECT_TOKENS: the prompt tokens LENGTH is expected to serve (default LENGTH); a run more than 5 % off stops the script.
 #     LENGTH is a size label, not a token count (HRX-like E421: a label of 100000 served 81,432; a step stopped on LENGTH as the expectation)
 #   machine env: IREE_PROFILE = an iree-profile binary built from the installed hrx-system tag (tools/iree-profile; not in the
@@ -44,13 +46,14 @@ for p in "$@"; do
   # the program the server runs (HRX-like Loom 0.3.0 port: each package by its own SDK, lsk_loom_serve); a step checks each arm's
   readlink -f "/proc/$spid/exe" > "$d/server.txt" 2>/dev/null || echo unknown > "$d/server.txt"
   python3 "$H/gpu_telemetry.py" record "$d/tel.tsv" --pid "$spid" & TEL=$!   # the server's own CPU is not contamination
-  "$PYTHON" "$H/profile_req.py" "http://127.0.0.1:$PORT" "$KIT_MODEL_ID" "$L" > "$d/run.req.json" 2> "$d/run.req.err" || die "events_ab STOP: request $p"
+  REQX=(); [ -n "${PROFILE_SAMPLING:-}" ] && REQX=(--sampling "$PROFILE_SAMPLING")   # sampled requests (default greedy: HRX-like c22)
+  "$PYTHON" "$H/profile_req.py" "http://127.0.0.1:$PORT" "$KIT_MODEL_ID" "$L" "${REQX[@]}" > "$d/run.req.json" 2> "$d/run.req.err" || die "events_ab STOP: request $p"
   kill $TEL 2>/dev/null; TEL=
   python3 "$H/gpu_telemetry.py" summary "$d/tel.tsv" "$tag" --cpu-max "${AB_CPU_MAX:-3}" | tee "$d/tel.txt"
   grep -qF -- "  cpu $tag: clean: " "$d/tel.txt" || unclean+=("$tag")   # fail closed: only a 'clean' CPU line is trusted
   grep -qF -- "  gpu $tag: clean: " "$d/tel.txt" || gpuunclean+=("$tag")   # other GPU clients (E631): only 'clean' is trusted
   lab=$(python3 -I "$H/context_label_check.py" "$d/run.req.json" "${EXPECT_TOKENS:-$L}"); lc=$?   # not inside the echo: its status was discarded there
-  echo "### $n $p $lab"
+  echo "### $n $p $lab sampling ${PROFILE_SAMPLING:-greedy}"
   [ $lc -eq 0 ] || die "events_ab STOP: run $n served another context than ${EXPECT_TOKENS:-$L} tokens (LENGTH $L is the request's size label: set EXPECT_TOKENS to what it serves)"
   lsk_stop || exit 1
   # the port can close before the server has finished writing its bundle: wait for the process itself, as the HRX-like fork's stop did

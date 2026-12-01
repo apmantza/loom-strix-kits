@@ -4,7 +4,10 @@ drafted decode of N tokens. Prefill and decode run different kernels (flash2 / G
 per-kernel statistics separate the verify step at context L from the prefill. Prints one JSON line like profile_requests.py
 (requests, draft counter deltas) so profile_stats.py can divide the decode kernels by the verify steps.
 
-usage: profile_req.py URL MODEL LENGTH [--tokens 300]
+usage: profile_req.py URL MODEL LENGTH [--tokens 300] [--sampling JSON]
+--sampling: body fields for both requests (e.g. '{"temperature": 0.7, "top_p": 0.8, "top_k": 20, "seed": 1}'); default greedy
+(bench_common.stream sends temperature 0). Every served profile before HRX-like c22 was greedy, so the sampled head select's k
+rounds never appeared in one (W/static-1201/topk). The fields are echoed in the output's "sampling".
 """
 import argparse
 import json
@@ -20,8 +23,13 @@ ap.add_argument("url")
 ap.add_argument("model")
 ap.add_argument("length", type=int)
 ap.add_argument("--tokens", type=int, default=300)
+ap.add_argument("--sampling", default=None, help="JSON object of sampling body fields (default: greedy)")
 a = ap.parse_args()
 TH = thinking_extra("off")
+SAMPLING = json.loads(a.sampling) if a.sampling else {}
+if not isinstance(SAMPLING, dict):
+    sys.exit(f"--sampling {a.sampling!r}: want a JSON object of body fields")
+TH = {**TH, **SAMPLING}
 nonce = f"{time.time()}"
 BIG = doc(32000)
 chars = int(a.length * 3.6)
@@ -40,7 +48,7 @@ def go(content, n):
             "decode_tps": s["decode_tps"] and round(s["decode_tps"], 2), "total_s": round(s["total"], 3)}
 
 
-out = {"scenario": f"dec{a.length // 1000}k", "warmup": go(f"[warm-up {nonce}] Say hi.", 2)}
+out = {"scenario": f"dec{a.length // 1000}k", "sampling": SAMPLING or "greedy", "warmup": go(f"[warm-up {nonce}] Say hi.", 2)}
 before = server_draft_counters(a.url)
 out["requests"] = [go(f"[{nonce}] Read this documentation, then write a long, detailed essay about it, section by section.\n\n" + text,
                       a.tokens)]

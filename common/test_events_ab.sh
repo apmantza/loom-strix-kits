@@ -43,7 +43,7 @@ port = int(next(x for x in a if x.startswith("--listen=")).rsplit(":", 1)[1])
 out = next((x.split("=", 1)[1] for x in a if x.startswith("--device_profiling_output=")), None)
 class Q(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        b = b'{"object":"list","data":[]}'
+        b = b'{"object":"list","data":[{"object":"model","id":"stub"}]}'   # a listed model: lsk_up waits for one (kit 4fbddf7, HRX-like E904)
         self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
     def log_message(self, *_):
         pass
@@ -152,6 +152,13 @@ check "an unknown gpu line (no client record): exit 2 (fail closed)" "[ \$(cat $
 run slowexit STUB_EXIT_DELAY=1.5
 check "a server that writes its bundle 1.5 s after its port closes: every run exported" \
   "[ \$(cat $T/slowexit.rc) = 0 ] && [ \$(grep -c '^iree-profile ' $T/slowexit.log) = 4 ] && [ -s $T/work/slowexit/4-a/events.jsonl ]"
+
+# HRX-like c22: every served profile was greedy (profile_req.py sends temperature 0), so the sampled head select (k rounds over the
+# vocabulary, ~3 ms per verify step at top_k 20) was in no profile. PROFILE_SAMPLING reaches every profiled request; unset, none.
+check "greedy by default: no --sampling on any request" "[ \$(grep -c '^profile_req.py ' $T/clean.log) = 4 ] && ! grep -q -- '--sampling' $T/clean.log"
+run sampled 'PROFILE_SAMPLING={"temperature": 0.7, "top_k": 20}'
+check "PROFILE_SAMPLING: every profiled request gets --sampling with the fields, the ### lines name them" \
+  "[ \$(cat $T/sampled.rc) = 0 ] && [ \$(grep -c -- '^profile_req.py .* 1000 --sampling {\"temperature\": 0.7, \"top_k\": 20}\$' $T/sampled.log) = 4 ] && [ \$(grep -c '^### [1-4] .* sampling {\"temperature\": 0.7' $T/sampled.out) = 4 ]"
 
 run label STUB_PROMPT_TOKENS=500
 check "served context off the label: exit 1 after run 1, no export" \
