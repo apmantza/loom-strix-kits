@@ -178,8 +178,9 @@ def judge(base, cand, measured, allow, allow_missing=()):
     return rows, fails
 
 
-def gate(base_pkg, cand_pkg, allow, out, jobs=2, all_=False, lc=None, allow_missing=()):
-    """parse both packages, compile what the closures cannot clear, judge; returns (rows, failures, compiles)"""
+def gate(base_pkg, cand_pkg, allow, out, jobs=2, all_=False, lc=None, allow_missing=(), report=False):
+    """parse both packages, compile what the closures cannot clear, judge; returns (rows, failures, compiles). REPORT: Loom's
+    summary report beside each code object (measure(); common/cand_lint.py's tier loss reads the residency from it)"""
     if lc is None:
         from kernel_lint import loom_compile
         lc = loom_compile()
@@ -192,7 +193,7 @@ def gate(base_pkg, cand_pkg, allow, out, jobs=2, all_=False, lc=None, allow_miss
     for side in ("base", "cand"):
         os.makedirs(os.path.join(out, side), exist_ok=True)
     with concurrent.futures.ThreadPoolExecutor(jobs) as ex:
-        res = list(ex.map(lambda w: measure(lc, w[2], w[1], os.path.join(out, w[0])), work))
+        res = list(ex.map(lambda w: measure(lc, w[2], w[1], os.path.join(out, w[0]), report), work))
     measured = {(w[0], w[1]): r for w, r in zip(work, res)}
     rows, fails = judge(base, cand, measured, allow, allow_missing)
     return rows, fails, len(work)

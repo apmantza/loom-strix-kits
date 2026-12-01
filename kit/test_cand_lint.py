@@ -21,7 +21,11 @@ binary_gate-shaped rows. Recurrences it prevents:
     singles; pairs refuses --accept / LINT_ACCEPT and clears LINT_ACCEPT for its builds;
   - binary_gate's own failures not judged with --allow (R6); pairs taking a failed build or a missing verdict as built (R8, F8);
   - the pairwise mode naming a pair whose failure a single switch already explains, or missing the pair: the first failing set is
-    the smallest one none of whose subsets fails.
+    the smallest one none of whose subsets fails;
+  - HRX-like E941 (lane lazy-1201): FLASH2_LAZY11 took g_attention_flash2(_f16o) from 240 to 248 VGPRs (granule 24: VGPR tier 6 -> 5;
+    384-lane workgroups seat 6 -> 3 waves per SIMD) and the lint passed it: a CHANGED kernel whose whole-workgroup residency tier
+    drops fails ('tier 6->3'); VGPRs that rise within a tier (240 -> 248 is not that; 232 -> 240, 216 -> 240 at 384 lanes) or under
+    an LDS limit (m256 GEMM 240 -> 256 at LDS tier 4) pass; a tier that cannot be read on either side fails closed, unpinnable.
 usage: python3 kit/test_cand_lint.py   (no compiler, no GPU)"""
 import json
 import os
@@ -53,7 +57,7 @@ def listing(body):
 
 
 def row(name, body):
-    return cl.lint_listing(name, *listing(body))
+    return resident(cl.lint_listing(name, *listing(body)), F2_240)
 
 
 LOAD = "global_load_b128 v[40:43], v[1:2], off"
@@ -73,8 +77,38 @@ SPILL = [LOAD, "scratch_load_b128 v[60:63], off, s0 offset:16"] + [WMMA] * 4 + [
 BACKEDGE = [WMMA, "s_waitcnt vmcnt(0)", "v_mov_b32 v50, v40", WMMA, LOAD, WMMA, WMMA]
 DEEP = [LOAD, WMMA, WMMA, "s_waitcnt vmcnt(2)", "v_mov_b32 v50, v40"]
 
+FIX = os.path.join(HERE, "fixtures")
+
+
+def occ_doc(doc):
+    """(VGPRs, kernel_lint tier_state) of a Loom compile report (kernel_lint.residency()'s pair, from a dict)"""
+    o = kl.occ_inputs(doc)
+    return doc["target_resources"]["vector"]["final"]["register_count"], kl.tier_state(o, kl.device_simds(o["target"]))
+
+
+def report(name, vgpr=None, vtier=None):
+    """a real trimmed compile report from kit/fixtures; VGPR / VTIER: the same report at another VGPR count, with the VGPR tier Loom
+    gives it (devices/gfx1151.md: 1536 / roundup(v, 24), cap 16) and Loom's own unrounded current tier"""
+    doc = json.load(open(os.path.join(FIX, name)))
+    if vgpr is not None:
+        r = next(x for x in doc["residency_constraints"]["rows"] if x["name"] == "amdgpu.vgpr")
+        r.update(units=vgpr, rounded_units=-(-vgpr // 24) * 24, independent_tier=vtier)
+        doc["target_resources"]["vector"]["final"]["register_count"] = vgpr
+        tr = doc["target_resources"]["residency"]
+        tr["current_tier"] = min(x["independent_tier"] for x in doc["residency_constraints"]["rows"] if x["kind"] != "unconstrained_resource")
+    return occ_doc(doc)
+
+
+def resident(r, rep):
+    """lint row R with the residency (VGPRs, tier_state) REP, as kernel_lint.lint sets it from the report beside the code object"""
+    return dict(r, vgpr=rep[0], occ=rep[1])
+
+
+F2_240 = report("flash2_bad2r_residency.json")          # pkg-bad2r's g_attention_flash2, generic compile: 240 VGPRs, tier 6
+F2_248 = report("flash2_bad2r_lazy_residency.json")     # pkg-bad2r-lazy's (FLASH2_LAZY11): 248 VGPRs, tier 3 (E941)
+
 # the gate's state table (HANDOFF r3): a base kernel row and one candidate per loss kind, with the loss it must report
-BASE = {"pf": "kept", "covers": [0, 4, 4], "loop_mm": 4, "scratch": 0, "cover_min": 5, "in_flight": 0}
+BASE = resident({"pf": "kept", "covers": [0, 4, 4], "loop_mm": 4, "scratch": 0, "cover_min": 5, "in_flight": 0}, F2_240)
 KINDS = {
     "pf": (dict(BASE, pf="drain"), {}, {("pf", "kept", "drain")}),
     "pf '-'": (dict(BASE, pf="-"), {}, {("pf", "kept", "none")}),
@@ -84,6 +118,7 @@ KINDS = {
     "mma": (dict(BASE, loop_mm=8), {}, {("mma", "4", "8")}),
     "lost loop": (dict(BASE, covers=None, loop_mm=None), {}, {("mma", "4", "none")}),
     "spill": (dict(BASE, scratch=2), {}, {("spill", "0", "2")}),
+    "tier": (resident(BASE, F2_248), {}, {("tier", "6", "3")}),                               # E941
 }
 
 
@@ -101,6 +136,43 @@ def pin(k, ls):
 
 def gate_row(k, verdict, fail=()):
     return {"kernel": k, "verdict": verdict, "fail": list(fail)}
+
+
+def tiers():
+    """E941: the residency tier in whole workgroups (kernel_lint.tier_state) is judged per CHANGED kernel"""
+    g = [gate_row("k", "CHANGED")]
+    ok(F2_240[1].get("tier") == 6 and F2_248[1].get("tier") == 3,
+       f"the lazy pair's real reports: 240 VGPRs -> 6 waves per SIMD, 248 -> 3 (two 12-wave workgroups -> one) ({F2_240[1].get('tier')}, {F2_248[1].get('tier')})")
+    lz = set(cl.losses(g[0], BASE, resident(BASE, F2_248)))
+    ok(lz == {("tier", "6", "3")}, f"E941: flash2 240 -> 248 VGPRs (LDS 61,952 B, 384 lanes) is a tier loss 6->3 ({lz})")
+    lines, f = cl.judge(g, {"k": BASE}, {"k": resident(BASE, F2_248)})
+    ok(any("tier 6->3" in x for x in f), f"E941: pkg-bad2r-lazy's flash2 fails the lint ({f})")
+    try:
+        pn = cl.parse_pins(["k:tier:6:3"])
+    except ValueError as e:
+        pn = None
+        ok(False, f"a tier pin parses ({e})")
+    ok(pn is not None and cl.judge(g, {"k": BASE}, {"k": resident(BASE, F2_248)}, pn)[1] == [], "a ledger pin k:tier:6:3 accepts the tier loss")
+    up = dict(BASE, pf="drain")
+    ok(cl.judge(g, {"k": BASE}, {"k": resident(up, F2_248)}, pn or {})[1] != [], "a tier pin does not accept another loss beside it")
+    # near misses: registers below the limiting tier are free (devices/gfx1151.md)
+    for what, b, c in (("232 -> 240 VGPRs (one granule, VGPR tier 6)", report("flash2_bad2r_residency.json", 232, 6), F2_240),
+                       ("237 -> 240 VGPRs (pkg-cmb2's flash2_f16o report -> pkg-bad2r's)", report("flash2_f16o_residency.json"), F2_240),
+                       ("216 -> 240 VGPRs (VGPR tier 7 -> 6, both seat two 384-lane workgroups: 6 waves per SIMD)",
+                        report("flash2_bad2r_residency.json", 216, 7), F2_240),
+                       ("an LDS-limited m256 GEMM 240 -> 256 VGPRs (VGPR tier 6 -> 5, LDS holds it at 4)",
+                        report("gemm_f16_swiglu_m256_e480_residency.json"), report("gemm_f16_store_m256_e480_residency.json"))):
+        ls = cl.losses(g[0], resident(BASE, b), resident(BASE, c))
+        ok(b[1].get("tier") == c[1].get("tier") is not None and ls == [] and cl.judge(g, {"k": resident(BASE, b)}, {"k": resident(BASE, c)})[1] == [],
+           f"near miss passes: {what}: tier {b[1].get('tier')} -> {c[1].get('tier')}, losses {ls}")
+    ok(cl.losses(g[0], resident(BASE, F2_248), BASE) == [], "a tier gain (3 -> 6) is no loss")
+    # fail closed: a tier that cannot be read on either side; no pin passes it
+    for what, b, c in (("the candidate has no compile report", BASE, dict(BASE, occ=None)),
+                       ("the candidate's tier is unverified", BASE, dict(BASE, occ={"why": "tier unverified: x"})),
+                       ("the base's tier is unverified", dict(BASE, occ={"why": "tier unverified: x"}), BASE)):
+        for pins in (None, cl.parse_pins(["k:tier:6:3"]) if pn is not None else None):
+            f = cl.judge(g, {"k": b}, {"k": c}, pins)[1]
+            ok(any("tier" in x and "unknown" in x for x in f), f"fail closed: {what} ({'pinned' if pins else 'no pin'}): {f}")
 
 
 def main():
@@ -285,6 +357,7 @@ def main():
     single = {**e520, (F,): True, (N, F): True}
     ok(cl.first_failures(single) == [(F,)], f"a single switch that fails alone is named, not its pairs ({cl.first_failures(single)})")
     ok(cl.first_failures({k: False for k in e520}) == [], "nothing fails: no set is named")
+    tiers()
     print(f"{'FAILED' if fails else 'all passed'} ({fails} failures)")
     return 1 if fails else 0
 

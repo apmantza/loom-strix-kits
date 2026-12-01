@@ -16,7 +16,13 @@ check BASE_PKG CAND_PKG --out DIR: common/binary_gate.py between the packages (i
       candidate does not is 'exposed a->b' (counts of ranks below FULL); a rank already below FULL in the base that drops further
       is 'coverR a->b' (verify r2 V2); a changed load count ('loads') or loop MMA count ('mma') is a loss of its own, and the
       ranks still pair from the lowest up across a load-count change (fail closed);
-    - a new spill in the hot loop (kernel_lint scratch, 'spill') or new scratch bytes (binary_gate, 'scratch'; a NEW kernel's too).
+    - a new spill in the hot loop (kernel_lint scratch, 'spill') or new scratch bytes (binary_gate, 'scratch'; a NEW kernel's too);
+    - a lower residency tier ('tier a->b', waves per SIMD in whole workgroups: kernel_lint.tier_state() of the Loom compile report
+      binary_gate writes beside each code object, the minimum over VGPRs (1536 / roundup(v, 24), cap 16), LDS per workgroup over the
+      WGP's pool, workgroup slots and the wave cap). Recurrence (HRX-like E941, lane lazy-1201): FLASH2_LAZY11 took
+      g_attention_flash2(_f16o) from 240 to 248 VGPRs, 384-lane workgroups seat 6 -> 3 waves per SIMD, and the lint passed it. VGPRs
+      that rise within a tier pass (registers below the limiting tier are free, devices/gfx1151.md). A tier that cannot be read on
+      either side (no report, tier_state 'unverified') fails closed and cannot be pinned.
   Pins (--accept 'KERNEL:KIND:FROM->TO' quoted, or KERNEL:KIND:FROM:TO; comma-separated; build.sh LINT_ACCEPT): a ledger-accepted loss. A kernel passes only when
   its pins equal its loss set exactly; any other or extra loss fails, a pin that does not equal its kernel's loss set fails, and a
   malformed pin (a regex, an unknown kind) is refused, exit 2 (verify r2 V1: '--accept flash2' passed E520's whole clash).
@@ -24,7 +30,8 @@ check BASE_PKG CAND_PKG --out DIR: common/binary_gate.py between the packages (i
   retired at +31 / +59): it passes with --accept 'g_attention_flash2_partial:exposed:1->3,g_attention_flash2_partial_f16o:exposed:1->3'
   (or the colon form g_attention_flash2_partial:exposed:1:3,...). A changed load count reports 'loads' and still compares the
   exposed count (verify r3 A: pinning loads alone hid an exposure).
-  Fail closed: a binary_gate ERROR row, a CHANGED kernel whose code objects cannot be linted (neither can be pinned). With
+  Fail closed: a binary_gate ERROR row, a CHANGED kernel whose code objects cannot be linted or whose tier cannot be read (none of
+  them can be pinned). With
   --allow, binary_gate's own failures (the untouched-kernel verdict) count; without it they are printed.
   text-only kernels (closure changed, code identical: e.g. the launch grid) have nothing to lint and are printed; common/ktest.sh
   KTEST_CHANGED selects their cases. NEW kernels have no base: printed, not judged (scratch in one fails).
@@ -156,13 +163,16 @@ def losses(gate_row, b, c):
                 out.append(("exposed", str(ne), str(ce)))
     if (c.get("scratch") or 0) and not (b.get("scratch") or 0):
         out.append(("spill", val(b.get("scratch") or 0), val(c["scratch"])))   # spills share vmcnt with the prefetch
+    bt, ct = (b.get("occ") or {}).get("tier"), (c.get("occ") or {}).get("tier")
+    if isinstance(bt, int) and isinstance(ct, int) and ct < bt:
+        out.append(("tier", str(bt), str(ct)))                         # E941: a lost residency tier (judge() fails an unread one)
     gb, gc = gate_row.get("base") or {}, gate_row.get("cand") or {}
     if (gc.get("scratch") or 0) > 0 and not (gb.get("scratch") or 0) > 0:
         out.append(("scratch", "0", str(gc["scratch"])))
     return out
 
 
-PIN = re.compile(r"([A-Za-z0-9_]+):(pf|exposed|cover\d+|loads|mma|spill|scratch):([A-Za-z0-9.]+)(?:->|:)([A-Za-z0-9.]+)")
+PIN = re.compile(r"([A-Za-z0-9_]+):(pf|exposed|cover\d+|loads|mma|spill|scratch|tier):([A-Za-z0-9.]+)(?:->|:)([A-Za-z0-9.]+)")
 
 
 def parse_pins(specs):
@@ -178,7 +188,7 @@ def parse_pins(specs):
             m = PIN.fullmatch(x)
             if not m:
                 raise ValueError(f"malformed pin {x!r}: want KERNEL:KIND:FROM->TO (quoted) or KERNEL:KIND:FROM:TO with an exact kernel name, KIND one of pf, exposed, "
-                                 "coverN, loads, mma, spill, scratch")
+                                 "coverN, loads, mma, spill, scratch, tier")
             pins.setdefault(m.group(1), set()).add(m.group(2, 3, 4))
     return pins
 
@@ -224,9 +234,14 @@ def judge(rows, lint_base, lint_cand, pins=None):
         if b is None or c is None:
             fails.append(f"{k}: CHANGED but its {'base' if b is None else 'candidate'} code object was not linted")
             continue
+        unread = [f"{side} {(x.get('occ') or {}).get('why', 'no compile report')}" for side, x in (("base", b), ("candidate", c))
+                  if not isinstance((x.get("occ") or {}).get("tier"), int)]
+        if unread:
+            fails.append(f"{k}: CHANGED and its residency tier is unknown ({'; '.join(unread)}): fail closed (E941)")
+            continue
         ex = exposed(b, c)
         settle(k, losses(r, b, c), f"pf {b['pf']}->{c['pf']} cov {f(b['cover_min'])}->{f(c['cover_min'])} fly {b['in_flight']}->"
-                                   f"{c['in_flight']}" + (f" exposed {ex[0]}->{ex[1]} of full {ex[2]}" if ex else ""))
+                                   f"{c['in_flight']} w/S {b['occ']['tier']}->{c['occ']['tier']} vgpr {b.get('vgpr')}->{c.get('vgpr')}" + (f" exposed {ex[0]}->{ex[1]} of full {ex[2]}" if ex else ""))
     for k, ps in sorted(pins.items()):
         if k not in used:
             fails.append(f"pin {k}:" + ",".join(f"{a}:{x}->{y}" for a, x, y in sorted(ps))
@@ -272,7 +287,7 @@ def check(base_pkg, cand_pkg, out, allow=(), allow_missing=(), jobs=2, lc=None, 
     cmd_sha: ktest_select.py changed checks them); returns (lines, failures)"""
     import binary_gate as bg
     os.makedirs(out, exist_ok=True)
-    rows, bfails, n = bg.gate(base_pkg, cand_pkg, list(allow), out, jobs, False, lc, list(allow_missing))
+    rows, bfails, n = bg.gate(base_pkg, cand_pkg, list(allow), out, jobs, False, lc, list(allow_missing), report=True)
     json.dump(rows, open(os.path.join(out, "bgate.json"), "w"), indent=1)
     lines = [f"binary_gate {base_pkg} -> {cand_pkg}: " + ", ".join(
         f"{v} {sum(1 for r in rows if r['verdict'] == v)}" for v in sorted({r["verdict"] for r in rows})) + f"; {n} compiles"]
