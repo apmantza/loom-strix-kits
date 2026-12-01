@@ -5,6 +5,7 @@
 set -u -o pipefail
 . "$(dirname "$0")/env.sh"; lsk_load "${1:?usage: ktest.sh KIT PKG TESTDIR}"
 P=${2:?package dir}; T=${3:?test dir}
+at() { case $1 in /*) echo "$1";; *) echo "$WORK/$1";; esac; }   # a test dir given absolute is not under WORK (HRX-like E976: W//W/... in the exit line)
 # KTEST_BASE=PKG (optional): judge the delta (common/ktest_delta.py). A red candidate runs the base package's tests from the same
 # kit tree; a case red on both is INHERITED, not a stop (E445). Unset: every FAIL stops, as before.
 # KTEST_CHANGED=BGATE.json (optional; binary_gate rows against a base, e.g. PKG.lint/bgate.json from build.sh LINT_BASE): generate
@@ -40,12 +41,12 @@ run_one() {   # PKG_DIR TESTDIR -> TESTDIR.run.log; the switches come from PKG_D
     env $SW KTEST_KERNELS="$KS" PATH="${VENV:+$VENV/bin:}$PATH" "$PYTHON" "$KIT_SRC/make_kernel_tests.py" "$p/llm_config.json" "$T" > "$T.gen.log" 2>&1
     rc=$?; grep -E "^selected generation" "$T.gen.log"
     [ $rc -eq 3 ] && { echo "ktest: the selection refused (see $T.gen.log): full suite"; FULL=1; rm -rf "$T"; }
-    [ $rc -ne 0 ] && [ $rc -ne 3 ] && die "test generation failed ($WORK/$T.gen.log)"
+    [ $rc -ne 0 ] && [ $rc -ne 3 ] && die "test generation failed ($(at "$T").gen.log)"
   fi
   if [ "$FULL" = 1 ]; then
     # shellcheck disable=SC2086
     env $SW PATH="${VENV:+$VENV/bin:}$PATH" "$PYTHON" "$KIT_SRC/make_kernel_tests.py" "$p/llm_config.json" "$T" > "$T.gen.log" 2>&1 \
-      || die "test generation failed ($WORK/$T.gen.log)"
+      || die "test generation failed ($(at "$T").gen.log)"
   fi
   GEN_T=""
   VENV=${VENV:-} bash "$KIT_SRC/run_kernel_tests.sh" "$p" "$T" > "$T.run.log" 2>&1
@@ -57,4 +58,4 @@ if [ "$rc" -ne 0 ] && [ -n "${KTEST_BASE:-}" ]; then
   run_one "$KTEST_BASE" "$T-base"
   python3 "$(dirname "$0")/ktest_delta.py" "$T.run.log" "$T-base.run.log" | tee "$T.delta.txt"; rc=${PIPESTATUS[0]}
 fi
-echo "ktest exit $rc ($WORK/$T.run.log)"; exit $rc
+echo "ktest exit $rc ($(at "$T").run.log)"; exit $rc
