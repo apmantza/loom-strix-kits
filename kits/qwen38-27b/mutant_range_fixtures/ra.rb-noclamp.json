@@ -1,0 +1,6 @@
+[
+[
+"    %kpc_rb = index.min %key_pos_rb, %pos_hi : index\n",
+"    %kpc_rb = index.max %key_pos_rb, %pos_hi : index\n"
+]
+]

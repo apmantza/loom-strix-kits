@@ -1,0 +1,6 @@
+[
+[
+"  %step = index.assume %step_id [range(%step_id, 0, 7)] : index\n",
+"  %step = index.assume %step_id [range(%step_id, 0, 8)] : index\n"
+]
+]

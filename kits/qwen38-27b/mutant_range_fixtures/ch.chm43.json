@@ -1,0 +1,10 @@
+[
+[
+"      %hs0_4 = scf.select %hq0_4, %hpb4, %hs0_3 : index\n",
+"      %hs0_4 = scf.select %hq0_4, %hpb3, %hs0_3 : index\n"
+],
+[
+"      %hs1_4 = scf.select %hq1_4, %hpb4, %hs1_3 : index\n",
+"      %hs1_4 = scf.select %hq1_4, %hpb3, %hs1_3 : index\n"
+]
+]

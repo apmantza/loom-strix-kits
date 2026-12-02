@@ -63,7 +63,8 @@
 - **A kernel-test mutant must break values, never addresses** (HRX-like E984, E991, E1001): a mutant that read one LDS row
   past its tile page-faulted the GPU on its wanted case instead of failing it; the reset closed the GPU queue and the production
   server listed its model with registration "failed" (serving nothing) for 1 h 45 min. Before a mutant runs on the GPU, prove
-  over the case geometry that it forms only addresses the candidate forms (a range check); a value break (another row of the same
+  over the case geometry that it forms only addresses the candidate forms (a range check: kits/<kit>/mutant_range.py, which
+  common/ktest.sh runs on any package whose .cmd is marked ' ; MUTANT: ' and refuses without); a value break (another row of the same
   tile) then reds as an ordinary FAIL (E1001: 10 vsplit cases). A server is up only when its model is listed as ready, not listed.
 
 ## Running

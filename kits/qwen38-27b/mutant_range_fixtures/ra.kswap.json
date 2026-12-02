@@ -1,0 +1,6 @@
+[
+[
+"    scf.yield %m_new, %l_new, %on0, %on1, %on2, %on3, %on4, %on5, %on6, %on7, %kh_k8q_ra, %vh_k8q_ra, %kh_b_k8q_ra, %vh_b_k8q_ra, %kh_k8s_ra, %vh_k8s_ra, %kh_ph32_rb : f32, f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<32xi8>, vector<32xi8>, vector<32xi8>, vector<32xi8>, f32, f32, i32\n",
+"    scf.yield %m_new, %l_new, %on0, %on1, %on2, %on3, %on4, %on5, %on6, %on7, %kh_b_k8q_ra, %vh_k8q_ra, %kh_k8q_ra, %vh_b_k8q_ra, %kh_k8s_ra, %vh_k8s_ra, %kh_ph32_rb : f32, f32, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<32xi8>, vector<32xi8>, vector<32xi8>, vector<32xi8>, f32, f32, i32\n"
+]
+]

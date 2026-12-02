@@ -129,7 +129,7 @@ class Build(Stub):
         self.assertTrue(self.verdict("cand").startswith("CAND_LINT: NOT RUN"))
 
 
-class Ktest(Stub):
+class KtestBase(Stub):
     def setUp(self):
         super().setUp()
         c = os.path.join(self.work, "cand")
@@ -151,6 +151,8 @@ class Ktest(Stub):
         with open(os.path.join(self.work, t + ".gen.log")) as f:
             return f.read()
 
+
+class Ktest(KtestBase):
     def test_selected(self):
         rc, out = self.run_sh("ktest.sh", "k", "cand", "t", KTEST_CHANGED="cand.lint/bgate.json")
         self.assertEqual(rc, 0, out)
@@ -190,6 +192,76 @@ class Ktest(Stub):
     def test_gate_file_of_another_base(self):   # F5: KTEST_BASE names the base the gate must have used
         rc, out = self.run_sh("ktest.sh", "k", "cand", "t", KTEST_CHANGED="cand.lint/bgate.json", KTEST_BASE="cand")
         self.assertIn("changed set unknown: full suite", out)
+
+
+# the kit's range checker is a separate process: this stub records its arguments and answers STUB_RANGE (the real one is tested in
+# kits/qwen38-27b/test_mutant_range.py)
+RANGE_STUB = """import os, sys
+open(os.path.join(os.path.dirname(os.path.abspath(sys.argv[2])), "range.argv"), "w").write(" ".join(sys.argv[1:]))
+ok = os.environ.get("STUB_RANGE") == "in"
+print("IN-RANGE (stub): ok" if ok else "OUT-OF-RANGE: stub row 1")
+sys.exit(0 if ok else 1)
+"""
+
+
+class KtestMutant(KtestBase):
+    """common/ktest.sh refuses a kernel-test mutant before generating its cases unless the kit's mutant_range.py proves it in range
+    against the candidate its binary gate names (HRX-like E984: a mutant page-faulted the GPU and the driver reset it under live)."""
+    def setUp(self):
+        super().setUp()
+        with open(os.path.join(self.work, "cand.cmd")) as f:
+            cmd = f.read().rstrip("\n")
+        wr(os.path.join(self.work, "cand.cmd"), cmd + " ; MUTANT: row off by one\n")
+        self.ident(os.path.join(self.work, "cand"))
+        wr(os.path.join(self.t, "kits", "k", "mutant_range.py"), RANGE_STUB)
+
+    def generated(self):
+        return os.path.exists(os.path.join(self.work, "t.gen.log"))
+
+    def test_in_range_runs(self):
+        rc, out = self.run_sh("ktest.sh", "k", "cand", "t", KTEST_CHANGED="cand.lint/bgate.json", STUB_RANGE="in")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("ktest: mutant range: IN-RANGE (stub): ok", out)
+        with open(os.path.join(self.work, "range.argv")) as f:
+            self.assertEqual(f.read(), os.path.join(self.work, "base") + " cand")
+        self.assertTrue(self.generated(), out)
+
+    def test_out_of_range_refused_before_generation(self):   # E984
+        rc, out = self.run_sh("ktest.sh", "k", "cand", "t", KTEST_CHANGED="cand.lint/bgate.json", STUB_RANGE="out")
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("not proven in range", out)
+        self.assertIn("OUT-OF-RANGE: stub row 1", out)
+        self.assertFalse(self.generated(), out)
+
+    def test_no_gate_file_refused(self):   # no candidate to prove the mutant against
+        rc, out = self.run_sh("ktest.sh", "k", "cand", "t", STUB_RANGE="in")
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("is a mutant: its candidate must come from KTEST_CHANGED", out)
+        self.assertFalse(self.generated(), out)
+
+    def test_gate_file_of_another_package_refused(self):
+        self.ident(os.path.join(self.work, "other"))
+        rc, out = self.run_sh("ktest.sh", "k", "cand", "t", KTEST_CHANGED="cand.lint/bgate.json", STUB_RANGE="in")
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("is a mutant: its candidate must come from KTEST_CHANGED", out)
+        self.assertFalse(self.generated(), out)
+
+    def test_kit_without_a_model_refused(self):
+        os.remove(os.path.join(self.t, "kits", "k", "mutant_range.py"))
+        rc, out = self.run_sh("ktest.sh", "k", "cand", "t", KTEST_CHANGED="cand.lint/bgate.json", STUB_RANGE="in")
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("has no mutant_range.py", out)
+        self.assertFalse(self.generated(), out)
+
+    def test_not_a_mutant_skips_the_check(self):
+        with open(os.path.join(self.work, "cand.cmd")) as f:
+            cmd = f.read().replace(" ; MUTANT: row off by one", "")
+        wr(os.path.join(self.work, "cand.cmd"), cmd)
+        self.ident(os.path.join(self.work, "cand"))
+        rc, out = self.run_sh("ktest.sh", "k", "cand", "t", KTEST_CHANGED="cand.lint/bgate.json", STUB_RANGE="out")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("mutant range", out)
+        self.assertFalse(os.path.exists(os.path.join(self.work, "range.argv")))
 
 
 if __name__ == "__main__":

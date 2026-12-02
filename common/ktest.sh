@@ -16,6 +16,21 @@ at() { case $1 in /*) echo "$1";; *) echo "$WORK/$1";; esac; }   # a test dir gi
 # kernel no case tests (make_kernel_tests.py exit 3). With KTEST_BASE the base's run uses the same selection. Go-live candidates
 # run without KTEST_CHANGED (the full suite): the run log's 'ktest scope:' line (full / subset / unknown, from the generator's
 # ktest_scope.json) says which, and HRX-like scripts/ktest_verdict.sh passes only 'full' unless the step admits more (KTEST_SCOPE_OK).
+# A kernel-test mutant (PKG.cmd ending ' ; MUTANT: WHAT') reaches the GPU only after kits/KIT/mutant_range.py proves it forms only
+# addresses its candidate forms (HRX-like E984: a mutant's out-of-range map row page-faulted the GPU in loom-test and the driver reset
+# the GPU under the live server). The candidate is the base of the mutant's binary gate (KTEST_CHANGED's verdict.json, which must
+# name PKG as its candidate). No gate file, no kit model, or a verdict other than IN-RANGE: refused before any generation.
+if [ -f "$P.cmd" ] && grep -qF ' ; MUTANT: ' "$P.cmd"; then
+  MV=$(dirname "${KTEST_CHANGED:-/nonexistent/x}")/verdict.json
+  MC=$(python3 -c 'import json, os, sys; v = json.load(open(sys.argv[1]))
+if os.path.realpath(v["cand"]) != os.path.realpath(sys.argv[2]): sys.exit(1)
+print(v["base"])' "$MV" "$P" 2>/dev/null) || die "ktest: $P is a mutant: its candidate must come from KTEST_CHANGED's verdict.json naming it ($MV)"
+  [ -f "$KD/mutant_range.py" ] || die "ktest: $P is a mutant and kit $KIT has no mutant_range.py to prove its addresses (E984)"
+  mkdir -p "$(dirname "$T")"
+  "$PYTHON" -I "$KD/mutant_range.py" "$MC" "$P" > "$T.range.txt" 2>&1 \
+    || die "ktest: mutant $P not proven in range against $MC: $(tail -1 "$T.range.txt") ($(at "$T").range.txt)"
+  echo "ktest: mutant range: $(tail -1 "$T.range.txt" | cut -c1-160)"
+fi
 KS=""; FULL=1
 # A generation that stops (an error, INT / TERM / HUP) removes the inputs it wrote, as run_kernel_tests.sh does after a run (11-26,
 # HRX-like E625: generated .npy outlived their runs); KTEST_KEEP=1 keeps them.

@@ -1,0 +1,6 @@
+[
+[
+"  %dfr_force = scalar.ori %dfr_f0, %fresh : i1\n",
+"  %dfr_force = scalar.ori %dfr_f0, %dfr_f0 : i1\n"
+]
+]
