@@ -102,6 +102,11 @@ for a fraction of the next one's cost.
   every measurement's floor is not built. A best case below the deciding bench's floor names the finer measurement that decides
   (the served lane ABBA, section 5), never 'the bench will tell' (HRX-like E536: q205's flash2 lever was 0.3-1.8 % of prefill against a
   7 % bench floor). Loom requires the same record (agent-driven-kernel-development.md, 'Admit only optimization that can close the gap').
+  A price is re-made when a diagnosis of the same kernel lands, and checked against our own source and records first: once counters or
+  an ablation name what a kernel waits on, every queued lever on it states why it still pays under that bound before its step runs
+  (HRX-like E950 -> E1001: counters showed vsplit waiting on barriers and issue, not memory, and the same row noted that the queued
+  page-map-in-LDS lever adds a barrier; it ran 15 h later unchanged and served +6.3 %; E934: a transposed-score rewrite was designed
+  for a flash2 the generator already wrote transposed).
 - **Call a cause a hypothesis until a count or an ablation shows it** (E76-E77: two causes stated as likely, both
   refuted by the next measurement). Report what was measured, what is suspected, and the test that will tell. A source
   read is a hypothesis too: follow the value from its producer to the binding the kernel reads before naming its memory,
@@ -202,6 +207,12 @@ more bytes than Strata's' after checking only Strata's file; our generator's doc
   other guard); (b) the case's reference does not copy the broken text (a reference built by undoing a rewrite on the package's
   own kernel carried the break into both sides). A text-edited break is refused when its added lines appear in the generated
   cases (HRX-like scripts/mutant_ref_check.sh).
+- **An exactness gate compares against the reference package served in the same step, never a stored file**: a stored reference goes
+  stale the moment an accepted inexact change joins the reference package. A file recorded before chunked GDN prefill (accepted
+  inexact) went live called an exact change 4 / 6 identical, and the reference package itself read the same 4 / 6 against it on every
+  record over two days, across two SDKs (HRX-like E857 -> E870 / E893). A tolerance gate takes its bar from the candidate's own error
+  and shows a planted defect above it before it judges: a dropped diagonal mask read 4.1e-4, under a fixed 1e-2 bar and inside the
+  candidate's own 3-4e-4 rounding (E901).
 - **Text rewrites of generated code are contracts.** A regex pass that finds code by its exact shape silently skips new
   shapes; make the build fail when a site is left half-converted, and prove that guard with a mutant (E31). Make passes
   terminate and idempotent (E76: a move pass swapped two blocks forever).
@@ -242,7 +253,13 @@ more bytes than Strata's' after checking only Strata's file; our generator's doc
 - **A shape-dependent switch owns a shape region only where it wins on every measured shape in it, with >= 3 shapes per region**
   (strix-llama.cpp's dispatch tables): a threshold set from one shape hands the shapes beside it to a variant that loses there
   (HRX-like E11 / E12: a row threshold extended to every format was rejected).
-- Ablate with realistic data on a power-limited chip; constant operands raise clocks (E15 vs E24).
+- Ablate with realistic data on a power-limited chip; constant operands raise clocks (E15 vs E24). **A served timing-only ablation
+  feeds its garbage to every later kernel**, and that can change the power state and the draft count of the whole request: an xor-8
+  shuffle ablation of GDN prefill made the outputs degenerate (token 0 first on 6 / 6 prompts, no draft accepted), and every prefill
+  kernel, the untouched flash2 included, ran at 2.47 instead of 2.19 GHz at the same 85 W (HRX-like E977); three other served garbage
+  ablations stayed within 0.5 % of the reference clock. Garbage drafts change the verify step count (E964: 138 vs 102 steps). Judge a
+  served ablation in cycles (device time x busy clock) beside an untouched control lane that must not move (refuse the verdict when
+  the busy clocks differ by more than 2 % or the control lane moves by more than 1 %), and per step only at matched step counts.
 - **At a power cap the clock follows temperature, and a compute-bound kernel's time follows the clock.** At 85 W the prefill clock
   read 2.22 / 2.20 / 2.17 / 2.11 GHz at 74 / 78 / 83 / 89 C across four server starts, while the GEMM lane's cycles stayed at
   239-241 G (+-0.5 %): its seconds moved 5 % with nothing changed. A latency-bound kernel (flash2, 126-136 G cycles) does not scale
