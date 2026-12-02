@@ -60,6 +60,11 @@
   `vector<8xi32>` (exact when the kept bits never cross a byte) and subtract a per-byte bias as `(c | 0x80) - k, ^ 0x80`.
 - **Generated-text rewrites are contracts**: every anchor exactly once, build fails otherwise (kit/kv8_late.py, gen_flash2s.py
   FLASH2_SPLITK_ANY), proven with a mutant.
+- **A kernel-test mutant must break values, never addresses** (HRX-like E984, E991, E1001): a mutant that read one LDS row
+  past its tile page-faulted the GPU on its wanted case instead of failing it; the reset closed the GPU queue and the production
+  server listed its model with registration "failed" (serving nothing) for 1 h 45 min. Before a mutant runs on the GPU, prove
+  over the case geometry that it forms only addresses the candidate forms (a range check); a value break (another row of the same
+  tile) then reds as an ordinary FAIL (E1001: 10 vsplit cases). A server is up only when its model is listed as ready, not listed.
 
 ## Running
 - **The harness must serve as production serves**: a harness default ran ELASTIC backing while production ran
