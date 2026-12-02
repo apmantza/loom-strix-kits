@@ -42,16 +42,27 @@ lsk_served() {   # the package the process on $PORT serves, as DIR/model.json; e
   echo "$d/$(basename -- "$m")"
 }
 
+lsk_reg() {   # the registration state of the model $PORT lists, from one /v1/models read: 'none' (no model listed, no answer or an
+  # unreadable body), else the first listed model's loom.registration ('-' without the field) and, when the server gives one, a space
+  # and its error as compact JSON ('failed {"code":9,"message":"GPU queue is closed"}'). The one parser of that state (HRX-like E991 / c46:
+  # q546 and q430 each carried a copy beside lsk_up's own match); lsk_up and the steps that record a state read it here.
+  curl -s -m 5 127.0.0.1:$PORT/v1/models | python3 -I -c 'import json, sys
+try: d = [m for m in json.load(sys.stdin).get("data", []) if m.get("object") == "model"]
+except Exception: d = []
+l = (d[0].get("loom") or {}) if d else {}
+print("none" if not d else str(l.get("registration", "-")) + (" " + json.dumps(l["error"], separators=(",", ":")) if "error" in l else ""))'
+}
+
 lsk_up() {   # [SECONDS]: wait until $PORT lists a model whose loom.registration is "ready" (default 60 s)
   # a listed model, not just a list: loom-serve answers '{"object":"list","data":[]}' while the model loads (HRX-like E904); and a
   # listed model is not a serving one: after a GPU reset it listed the model with registration "failed" ("GPU queue is closed") and
   # served nothing for an hour (HRX-like E984). Only "ready" is up (fail closed: no field, or any other state, waits); "failed" returns
-  # at once with the server's error on stderr.
-  local t=$((SECONDS + ${1:-60})) b
+  # at once with the server's error on stderr. The state is lsk_reg's (the first listed model).
+  local t=$((SECONDS + ${1:-60})) r
   while :; do
-    b=$(curl -s -m 5 127.0.0.1:$PORT/v1/models | tr -d ' \n')
-    case "$b" in *'"object":"model"'*'"registration":"ready"'*) return 0;;
-      *'"object":"model"'*'"registration":"failed"'*) echo "lsk_up: :$PORT registration failed: $(echo "$b" | grep -o '"error":{[^}]*}' | head -1)" >&2; return 1;; esac
+    r=$(lsk_reg)
+    case "$r" in ready|"ready "*) return 0;;
+      failed|"failed "*) r=${r#failed}; echo "lsk_up: :$PORT registration failed:${r:- (no error given)}" >&2; return 1;; esac
     [ $SECONDS -lt $t ] || return 1; sleep 2
   done
 }
