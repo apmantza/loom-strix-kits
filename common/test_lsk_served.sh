@@ -30,7 +30,9 @@ import http.server, sys
 port = int(next(x for x in sys.argv[1:] if x.startswith("--listen=")).rsplit(":", 1)[1])
 class Q(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        b = b'{"object":"list","data":[]}'; self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+        # a listed, ready model: lsk_serve_bg waits for one through lsk_up (HRX-like E904 / E984); the empty list this stub gave before
+        # kit 4b5776a left every lsk_serve_bg case 'did not come up' (4 FAILs on main, found by c46 12-02)
+        b = b'{"object":"list","data":[{"object":"model","id":"stub","loom":{"registration":"ready"}}]}'; self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
     def log_message(self, *_): pass
 http.server.HTTPServer(("127.0.0.1", port), Q).serve_forever()
 EOF
