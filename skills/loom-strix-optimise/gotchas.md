@@ -30,6 +30,10 @@
   v0.2.0 :913-942), so no two profiled dispatches overlap. '0 of 158k dispatches overlapped' measured the profiler, not
   command.concurrent (HRX-like E882 -> E887). Judge concurrency unprofiled: a seeded served bench, or loom-benchmark --compare
   with an A/A pair beside it (its pair form had a ~5 % A/A floor, E873).
+  Until an unprofiled probe shows two siblings overlapping on one gfx1151 queue, price a command.concurrent lever as if they ran back
+  to back: a cache-warming touch priced as free inside its partner's wave (-1.1 % of the verify step, HRX-like E971) served +0.5 %
+  [0.4, 0.6], its fully serialized net within 0.07 ms of a ~114 ms step (E1007); the one concurrency gain on file (-0.6 %, E895) has
+  no shown mechanism.
 
 ## Kernels and the SDK
 - **A HIP control built from another engine's source is only a control once its schedule is checked.** Strata's 8-column Q5_K matvec
