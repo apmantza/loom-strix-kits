@@ -1,0 +1,6 @@
+[
+[
+"        %pl_li_v = index.sub %kh_pg, %pl_base : index\n",
+"        %pl_li_w = index.sub %kh_pg, %pl_base : index\n        %pl_li_v = index.add %pl_li_w, %c1 : index\n"
+]
+]

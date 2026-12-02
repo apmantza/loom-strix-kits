@@ -1,0 +1,6 @@
+[
+[
+"    %ra_t2_raw = index.add %kt, %c2 : index\n",
+"    %ra_t2_raw = index.add %kt, %c1 : index\n"
+]
+]

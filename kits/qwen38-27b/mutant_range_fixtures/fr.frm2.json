@@ -1,0 +1,6 @@
+[
+[
+"    %dfr_base = scf.select %dfr_force, %dfr_zero32, %dfr_nb : i32\n",
+"    %dfr_base = scf.select %dfr_force, %dfr_zero32, %dfr_zero32 : i32\n"
+]
+]

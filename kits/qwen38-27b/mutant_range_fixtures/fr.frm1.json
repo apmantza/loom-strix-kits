@@ -1,0 +1,6 @@
+[
+[
+"  %dfr_f0 = scalar.ori %dfr_full, %dfr_fork : i1\n",
+"  %dfr_f0 = scalar.ori %dfr_full, %dfr_full : i1\n"
+]
+]

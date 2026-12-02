@@ -1,0 +1,616 @@
+kernel.def export("g_gdn_recurrence_rec") @g_gdn_recurrence_rec(%spans: index) {
+  %c1 = index.constant 1 : index
+  %heads = index.constant 48 : index
+  %tiles = index.constant 32 : index
+  %c32 = index.constant 32 : index
+  kernel.launch.config workgroups(%heads, %tiles, %spans) workgroup_size(%c32, %c1, %c1) : index
+} launch(%tokens_arg: index, %spans_arg: index, %layer_arg: index, %metadata: buffer, %origins: buffer, %arena: buffer, %x: buffer, %inverse: buffer, %alpha: buffer, %beta: buffer, %ssm_a: buffer, %dt_bias: buffer, %out: buffer, %bank: buffer) {
+  %tokens = index.assume %tokens_arg [range(%tokens_arg, 1, 8192)] : index
+  %spans = index.assume %spans_arg [range(%spans_arg, 1, 8192)] : index
+  %layer = index.assume %layer_arg [range(%layer_arg, 0, 47)] : index
+  %head_id = kernel.workgroup.id<x> : index
+  %vh = index.assume %head_id [range(%head_id, 0, 47)] : index
+  %tile_id = kernel.workgroup.id<y> : index
+  %tile = index.assume %tile_id [range(%tile_id, 0, 31)] : index
+  %span_id = kernel.workgroup.id<z> : index
+  %span = index.assume %span_id [lt(%span_id, %spans)] : index
+  %lane_id = kernel.workitem.id<x> : index
+  %lane = index.assume %lane_id [range(%lane_id, 0, 31)] : index
+  %zero = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1i = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %zero_f = scalar.constant 0.0 : f32
+  %w32 = scalar.constant 32 : i32
+  %x1 = scalar.constant 1 : i32
+  %x2 = scalar.constant 2 : i32
+  %x4 = scalar.constant 4 : i32
+  %x8 = scalar.constant 8 : i32
+  %active, %length, %start32, %row, %first = func.call @g_gdn_span(%metadata, %spans, %span) : (buffer, index, index) -> (i1, index, i32, index, index)
+  %cpf_len = index.constant 64 : index
+  %in_class = index.cmp ult, %length, %cpf_len : index
+  %mine = scalar.andi %active, %in_class : i1
+  scf.if %mine {
+  %layer_stride = index.constant 3268608 : offset
+  %layer_bytes = index.scale %layer, %layer_stride : index, offset -> offset
+  %reader, %writer, %fresh = func.call @g_gdn_slots(%origins, %row, %start32, %layer_bytes) : (buffer, index, i32, offset) -> (offset, offset, i1)
+  %x_view = buffer.view %x[%zero] : buffer -> view<[%tokens]x10240xf32>
+  %inv_view = buffer.view %inverse[%zero] : buffer -> view<[%tokens]x32xf32>
+  %alpha_view = buffer.view %alpha[%zero] : buffer -> view<[%tokens]x48xf32>
+  %beta_view = buffer.view %beta[%zero] : buffer -> view<[%tokens]x48xf32>
+  %a_view = buffer.view %ssm_a[%zero] : buffer -> view<48xf32>
+  %bias_view = buffer.view %dt_bias[%zero] : buffer -> view<48xf32>
+  %out_view = buffer.view %out[%zero] : buffer -> view<[%tokens]x6144xf32>
+  %bank_rows_w = index.constant 8 : index
+  %bank_rows_c = index.constant 32 : index
+  %bank_rows_s = index.min %spans, %bank_rows_c : index
+  %bank_rows = index.mul %bank_rows_s, %bank_rows_w : index
+  %bd_view_rb = index.constant 24768 : offset
+  %bd_view_lb = index.scale %bank_rows, %bd_view_rb : index, offset -> offset
+  %bd_view_at = index.scale %layer, %bd_view_lb : index, offset -> offset
+  %bd_view = buffer.view %bank[%bd_view_at] : buffer -> view<[%bank_rows]x6192xf32>
+  %rank_pub = func.call @g_gdn_publish(%metadata, %spans, %span) : (buffer, index, index) -> (i1)
+  %rank_true = scalar.constant true : i1
+  %rank_spec = scalar.xori %rank_pub, %rank_true : i1
+  %rank = func.call @g_gdn_spec_rank(%metadata, %spans, %span) : (buffer, index, index) -> (index)
+  %rank_cap = index.constant 32 : index
+  %rank_in = index.cmp ult, %rank, %rank_cap : index
+  %rank_ok = scalar.andi %rank_spec, %rank_in : i1
+  %state_view = buffer.view %arena[%reader] : buffer -> view<786432xf32>
+  %next_view = buffer.view %arena[%writer] : buffer -> view<786432xf32>
+  %cdk = index.constant 128 : index
+  %cdv = index.constant 128 : index
+  %chk = index.constant 16 : index
+  %crl = index.constant 16 : index
+  %crpl = index.constant 8 : index
+  %ccpw = index.constant 4 : index
+  %ccw = index.constant 2 : index
+  %r_value = index.rem %lane, %crl : index
+  %r = index.assume %r_value [range(%r_value, 0, 15)] : index
+  %cg_value = index.div %lane, %crl : index
+  %cg = index.assume %cg_value [range(%cg_value, 0, 1)] : index
+  %row_off = index.mul %r, %crpl : index
+  %kh = index.rem %vh, %chk : index
+  %kh_base = index.mul %kh, %cdk : index
+  %q_row_value = index.add %kh_base, %row_off : index
+  %q_row = index.assume %q_row_value [range(%q_row_value, 0, 2040)] : index
+  %k_skip = index.constant 2048 : index
+  %k_row_value = index.add %q_row, %k_skip : index
+  %k_row = index.assume %k_row_value [range(%k_row_value, 2048, 4088)] : index
+  %q_norm_index = index.mul %kh, %c2 : index
+  %k_norm_index = index.add %q_norm_index, %c1i : index
+  %tile_col = index.mul %tile, %ccpw : index
+  %grp_col = index.mul %cg, %ccw : index
+  %col0 = index.add %tile_col, %grp_col : index
+  %head_columns = index.mul %vh, %cdv : index
+  %out_channel_value = index.add %head_columns, %col0 : index
+  %out_channel = index.assume %out_channel_value [range(%out_channel_value, 0, 6142)] : index
+  %v_skip = index.constant 4096 : index
+  %v_channel_value = index.add %v_skip, %out_channel : index
+  %v_channel = index.assume %v_channel_value [range(%v_channel_value, 4096, 10238)] : index
+  %sc0c = index.constant 0 : index
+  %sc0 = index.add %out_channel, %sc0c : index
+  %sb0 = index.mul %sc0, %cdk : index
+  %si0_value = index.add %sb0, %row_off : index
+  %si0 = index.assume %si0_value [range(%si0_value, 0, 786424)] : index
+  %sc1c = index.constant 1 : index
+  %sc1 = index.add %out_channel, %sc1c : index
+  %sb1 = index.mul %sc1, %cdk : index
+  %si1_value = index.add %sb1, %row_off : index
+  %si1 = index.assume %si1_value [range(%si1_value, 0, 786424)] : index
+  %zero_r = vector.splat %zero_f : vector<8xf32>
+  %init0, %init1 = scf.if %fresh -> (vector<8xf32>, vector<8xf32>) {
+    scf.yield %zero_r, %zero_r : vector<8xf32>, vector<8xf32>
+  } else {
+    %g0 = vector.load %state_view[%si0] : view<786432xf32> -> vector<8xf32>
+    %g1 = vector.load %state_view[%si1] : view<786432xf32> -> vector<8xf32>
+    scf.yield %g0, %g1 : vector<8xf32>, vector<8xf32>
+  }
+  %dfr_z = index.constant 0 : offset
+  %dfr_rb, %dfr_wb, %dfr_fr = func.call @g_gdn_slots(%origins, %row, %start32, %dfr_z) : (buffer, index, i32, offset) -> (offset, offset, i1)
+  %dfr_lb = index.constant 527616 : offset
+  %dfr_lo = index.scale %layer, %dfr_lb : index, offset -> offset
+  %dfr_pb = index.constant 156893184 : offset
+  %dfr_a0 = index.add %dfr_rb, %dfr_pb : offset
+  %dfr_at = index.add %dfr_a0, %dfr_lo : offset
+  %dfr_hdr = buffer.view %arena[%dfr_at] : buffer -> view<4xi32>
+  %dfr_k_off = index.constant 256 : offset
+  %dfr_k_at = index.add %dfr_at, %dfr_k_off : offset
+  %dfr_k = buffer.view %arena[%dfr_k_at] : buffer -> view<16x2048xf32>
+  %dfr_d_off = index.constant 131328 : offset
+  %dfr_d_at = index.add %dfr_at, %dfr_d_off : offset
+  %dfr_d = buffer.view %arena[%dfr_d_at] : buffer -> view<16x6192xf32>
+  %dfr_zero32 = scalar.constant 0 : i32
+  %dfr_n32 = scf.if %fresh -> (i32) {
+    scf.yield %dfr_zero32 : i32
+  } else {
+    %dfr_l = view.load %dfr_hdr[0] : view<4xi32> -> i32
+    scf.yield %dfr_l : i32
+  }
+  %dfr_nb = scalar.assume %dfr_n32 [range(%dfr_n32, 0, 16)] : i32
+  %dfr_n = index.cast %dfr_nb : i32 to index
+  %dfr_dc_c = index.constant 6144 : index
+  %dfr_dc_v = index.add %dfr_dc_c, %vh : index
+  %dfr_dc = index.assume %dfr_dc_v [range(%dfr_dc_v, 6144, 6191)] : index
+  %dfr_c0 = index.assume %sc0 [range(%sc0, 0, 6143)] : index
+  %dfr_c1 = index.assume %sc1 [range(%sc1, 0, 6143)] : index
+  %pinit0, %pinit1 = scf.for %dfr_p = [%c0 to %dfr_n step %c1i](%dfr_s0 = %init0 : vector<8xf32>, %dfr_s1 = %init1 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>) {
+    %dfr_pb = index.assume %dfr_p [range(%dfr_p, 0, 15)] : index
+    %dfr_kv = vector.load %dfr_k[%dfr_pb, %q_row] : view<16x2048xf32> -> vector<8xf32>
+    %dfr_dec = view.load %dfr_d[%dfr_pb, %dfr_dc] : view<16x6192xf32> -> f32
+    %dfr_decv = vector.splat %dfr_dec : vector<8xf32>
+    %dfr_dk0 = view.load %dfr_d[%dfr_pb, %dfr_c0] : view<16x6192xf32> -> f32
+    %dfr_dkv0 = vector.splat %dfr_dk0 : vector<8xf32>
+    %dfr_sd0 = vector.mulf %dfr_s0, %dfr_decv : vector<8xf32>
+    %dfr_n0 = vector.fmaf %dfr_kv, %dfr_dkv0, %dfr_sd0 : vector<8xf32>
+    %dfr_dk1 = view.load %dfr_d[%dfr_pb, %dfr_c1] : view<16x6192xf32> -> f32
+    %dfr_dkv1 = vector.splat %dfr_dk1 : vector<8xf32>
+    %dfr_sd1 = vector.mulf %dfr_s1, %dfr_decv : vector<8xf32>
+    %dfr_n1 = vector.fmaf %dfr_kv, %dfr_dkv1, %dfr_sd1 : vector<8xf32>
+    scf.yield %dfr_n0, %dfr_n1 : vector<8xf32>, vector<8xf32>
+  }
+  %dfr_lim = index.constant 8 : index
+  %dfr_full = index.cmp ugt, %dfr_n, %dfr_lim : index
+  %dfr_fork = index.cmp ne, %dfr_rb, %dfr_wb : offset
+  %dfr_f0 = scalar.ori %dfr_full, %dfr_fork : i1
+  %dfr_force = scalar.ori %dfr_f0, %fresh : i1
+  %dfr_wr = scalar.andi %rank_spec, %dfr_force : i1
+  scf.if %dfr_wr {
+    vector.store %pinit0, %next_view[%si0] {cache_scope = device, cache_temporal = non_temporal} : vector<8xf32>, view<786432xf32>
+    vector.store %pinit1, %next_view[%si1] {cache_scope = device, cache_temporal = non_temporal} : vector<8xf32>, view<786432xf32>
+  }
+  %dfr_h0 = index.cmp eq, %vh, %c0 : index
+  %dfr_h1 = index.cmp eq, %tile, %c0 : index
+  %dfr_h2 = index.cmp eq, %lane, %c0 : index
+  %dfr_h3 = scalar.andi %dfr_h0, %dfr_h1 : i1
+  %dfr_h4 = scalar.andi %dfr_h3, %dfr_h2 : i1
+  %dfr_hw = scalar.andi %dfr_h4, %rank_spec : i1
+  scf.if %dfr_hw {
+    %dfw_z = index.constant 0 : offset
+    %dfw_rb, %dfw_wb, %dfw_fr = func.call @g_gdn_slots(%origins, %row, %start32, %dfw_z) : (buffer, index, i32, offset) -> (offset, offset, i1)
+    %dfw_lb = index.constant 527616 : offset
+    %dfw_lo = index.scale %layer, %dfw_lb : index, offset -> offset
+    %dfw_pb = index.constant 156893184 : offset
+    %dfw_a0 = index.add %dfw_wb, %dfw_pb : offset
+    %dfw_at = index.add %dfw_a0, %dfw_lo : offset
+    %dfw_hdr = buffer.view %arena[%dfw_at] : buffer -> view<4xi32>
+    %dfw_k_off = index.constant 256 : offset
+    %dfw_k_at = index.add %dfw_at, %dfw_k_off : offset
+    %dfw_k = buffer.view %arena[%dfw_k_at] : buffer -> view<16x2048xf32>
+    %dfw_d_off = index.constant 131328 : offset
+    %dfw_d_at = index.add %dfw_at, %dfw_d_off : offset
+    %dfw_d = buffer.view %arena[%dfw_d_at] : buffer -> view<16x6192xf32>
+    %dfr_base = scf.select %dfr_force, %dfr_zero32, %dfr_nb : i32
+    view.store %dfr_base, %dfw_hdr[1] : i32, view<4xi32>
+  }
+  %a = view.load %a_view[%vh] : view<48xf32> -> f32
+  %dt_bias_value = view.load %bias_view[%vh] : view<48xf32> -> f32
+  %scale = scalar.constant 0.08838834764831845 : f32
+  %zero4 = vector.splat %zero_f : vector<2xf32>
+  %last_step = index.sub %length, %c1i : index
+  %pf_first = index.assume %first [lt(%first, %tokens)] : index
+  %pf_qv = vector.load %x_view[%pf_first, %q_row] : view<[%tokens]x10240xf32> -> vector<8xf32>
+  %pf_kv = vector.load %x_view[%pf_first, %k_row] : view<[%tokens]x10240xf32> -> vector<8xf32>
+  %pf_vv = vector.load %x_view[%pf_first, %v_channel] : view<[%tokens]x10240xf32> -> vector<2xf32>
+  %pf_qi = view.load %inv_view[%pf_first, %q_norm_index] : view<[%tokens]x32xf32> -> f32
+  %pf_ki = view.load %inv_view[%pf_first, %k_norm_index] : view<[%tokens]x32xf32> -> f32
+  %pf_al = view.load %alpha_view[%pf_first, %vh] : view<[%tokens]x48xf32> -> f32
+  %pf_be = view.load %beta_view[%pf_first, %vh] : view<[%tokens]x48xf32> -> f32
+  %final0, %final1, %pf_unused_qv, %pf_unused_kv, %pf_unused_vv, %pf_unused_qi, %pf_unused_ki, %pf_unused_al, %pf_unused_be, %ob_unused, %db_unused, %gb_unused = scf.for %step = [%c0 to %length step %c1i](%s0 = %pinit0 : vector<8xf32>, %s1 = %pinit1 : vector<8xf32>, %qv = %pf_qv : vector<8xf32>, %kv = %pf_kv : vector<8xf32>, %vv = %pf_vv : vector<2xf32>, %qi = %pf_qi : f32, %ki = %pf_ki : f32, %al = %pf_al : f32, %be = %pf_be : f32, %ob = %zero4 : vector<2xf32>, %db = %zero4 : vector<2xf32>, %gb = %zero_f : f32) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<2xf32>, f32, f32, f32, f32, vector<2xf32>, vector<2xf32>, f32) {
+    %nx_step_raw = index.add %step, %c1i : index
+    %nx_step = index.min %nx_step_raw, %last_step : index
+    %nx_tabs_value = index.add %first, %nx_step : index
+    %nx_tabs = index.assume %nx_tabs_value [lt(%nx_tabs_value, %tokens)] : index
+    %nx_qv = vector.load %x_view[%nx_tabs, %q_row] : view<[%tokens]x10240xf32> -> vector<8xf32>
+    %nx_kv = vector.load %x_view[%nx_tabs, %k_row] : view<[%tokens]x10240xf32> -> vector<8xf32>
+    %nx_vv = vector.load %x_view[%nx_tabs, %v_channel] : view<[%tokens]x10240xf32> -> vector<2xf32>
+    %nx_qi = view.load %inv_view[%nx_tabs, %q_norm_index] : view<[%tokens]x32xf32> -> f32
+    %nx_ki = view.load %inv_view[%nx_tabs, %k_norm_index] : view<[%tokens]x32xf32> -> f32
+    %nx_al = view.load %alpha_view[%nx_tabs, %vh] : view<[%tokens]x48xf32> -> f32
+    %nx_be = view.load %beta_view[%nx_tabs, %vh] : view<[%tokens]x48xf32> -> f32
+    %alpha_biased = scalar.addf %al, %dt_bias_value : f32
+    %alpha_positive = scalar.softplusf<afn> %alpha_biased : f32
+    %gate = scalar.mulf %alpha_positive, %a : f32
+    %decay = scalar.expf<afn> %gate : f32
+    %decay_vector = vector.splat %decay : vector<8xf32>
+    %kdecay = scalar.mulf %ki, %decay : f32
+    %beta_value = scalar.logisticf<afn> %be : f32
+    %qscale = scalar.mulf %qi, %scale : f32
+    %p0 = vector.dotf<reassoc|contract> %s0, %kv, %zero_f : vector<8xf32>, vector<8xf32>, f32
+    %p0_x1, %p0_u1 = kernel.subgroup.shuffle<xor> %p0, %x1, %w32 : f32, i32, i32
+    %p0_s1 = scalar.addf %p0, %p0_x1 : f32
+    %p0_s1_x2, %p0_s1_u2 = kernel.subgroup.shuffle<xor> %p0_s1, %x2, %w32 : f32, i32, i32
+    %p0_s2 = scalar.addf %p0_s1, %p0_s1_x2 : f32
+    %p0_s2_x4, %p0_s2_u4 = kernel.subgroup.shuffle<xor> %p0_s2, %x4, %w32 : f32, i32, i32
+    %p0_s4 = scalar.addf %p0_s2, %p0_s2_x4 : f32
+    %p0_s4_x8, %p0_s4_u8 = kernel.subgroup.shuffle<xor> %p0_s4, %x8, %w32 : f32, i32, i32
+    %p0_s8 = scalar.addf %p0_s4, %p0_s4_x8 : f32
+    %v0 = vector.extract %vv[0] : vector<2xf32> -> f32
+    %pred0 = scalar.mulf %p0_s8, %kdecay : f32
+    %res0 = scalar.subf %v0, %pred0 : f32
+    %del0 = scalar.mulf %res0, %beta_value : f32
+    %dk0 = scalar.mulf %del0, %ki : f32
+    %dkv0 = vector.splat %dk0 : vector<8xf32>
+    %sd0 = vector.mulf %s0, %decay_vector : vector<8xf32>
+    %n0 = vector.fmaf %kv, %dkv0, %sd0 : vector<8xf32>
+    %p1 = vector.dotf<reassoc|contract> %s1, %kv, %zero_f : vector<8xf32>, vector<8xf32>, f32
+    %p1_x1, %p1_u1 = kernel.subgroup.shuffle<xor> %p1, %x1, %w32 : f32, i32, i32
+    %p1_s1 = scalar.addf %p1, %p1_x1 : f32
+    %p1_s1_x2, %p1_s1_u2 = kernel.subgroup.shuffle<xor> %p1_s1, %x2, %w32 : f32, i32, i32
+    %p1_s2 = scalar.addf %p1_s1, %p1_s1_x2 : f32
+    %p1_s2_x4, %p1_s2_u4 = kernel.subgroup.shuffle<xor> %p1_s2, %x4, %w32 : f32, i32, i32
+    %p1_s4 = scalar.addf %p1_s2, %p1_s2_x4 : f32
+    %p1_s4_x8, %p1_s4_u8 = kernel.subgroup.shuffle<xor> %p1_s4, %x8, %w32 : f32, i32, i32
+    %p1_s8 = scalar.addf %p1_s4, %p1_s4_x8 : f32
+    %v1 = vector.extract %vv[1] : vector<2xf32> -> f32
+    %pred1 = scalar.mulf %p1_s8, %kdecay : f32
+    %res1 = scalar.subf %v1, %pred1 : f32
+    %del1 = scalar.mulf %res1, %beta_value : f32
+    %dk1 = scalar.mulf %del1, %ki : f32
+    %dkv1 = vector.splat %dk1 : vector<8xf32>
+    %sd1 = vector.mulf %s1, %decay_vector : vector<8xf32>
+    %n1 = vector.fmaf %kv, %dkv1, %sd1 : vector<8xf32>
+    %o0 = vector.dotf<reassoc|contract> %n0, %qv, %zero_f : vector<8xf32>, vector<8xf32>, f32
+    %o0_x1, %o0_u1 = kernel.subgroup.shuffle<xor> %o0, %x1, %w32 : f32, i32, i32
+    %o0_s1 = scalar.addf %o0, %o0_x1 : f32
+    %o0_s1_x2, %o0_s1_u2 = kernel.subgroup.shuffle<xor> %o0_s1, %x2, %w32 : f32, i32, i32
+    %o0_s2 = scalar.addf %o0_s1, %o0_s1_x2 : f32
+    %o0_s2_x4, %o0_s2_u4 = kernel.subgroup.shuffle<xor> %o0_s2, %x4, %w32 : f32, i32, i32
+    %o0_s4 = scalar.addf %o0_s2, %o0_s2_x4 : f32
+    %o0_s4_x8, %o0_s4_u8 = kernel.subgroup.shuffle<xor> %o0_s4, %x8, %w32 : f32, i32, i32
+    %o0_s8 = scalar.addf %o0_s4, %o0_s4_x8 : f32
+    %out0 = scalar.mulf %o0_s8, %qscale : f32
+    %o1 = vector.dotf<reassoc|contract> %n1, %qv, %zero_f : vector<8xf32>, vector<8xf32>, f32
+    %o1_x1, %o1_u1 = kernel.subgroup.shuffle<xor> %o1, %x1, %w32 : f32, i32, i32
+    %o1_s1 = scalar.addf %o1, %o1_x1 : f32
+    %o1_s1_x2, %o1_s1_u2 = kernel.subgroup.shuffle<xor> %o1_s1, %x2, %w32 : f32, i32, i32
+    %o1_s2 = scalar.addf %o1_s1, %o1_s1_x2 : f32
+    %o1_s2_x4, %o1_s2_u4 = kernel.subgroup.shuffle<xor> %o1_s2, %x4, %w32 : f32, i32, i32
+    %o1_s4 = scalar.addf %o1_s2, %o1_s2_x4 : f32
+    %o1_s4_x8, %o1_s4_u8 = kernel.subgroup.shuffle<xor> %o1_s4, %x8, %w32 : f32, i32, i32
+    %o1_s8 = scalar.addf %o1_s4, %o1_s4_x8 : f32
+    %out1 = scalar.mulf %o1_s8, %qscale : f32
+    %outv = vector.from_elements %out0, %out1 : vector<2xf32>
+    %ob_slot = index.rem %step, %crl : index
+    %ob_mine = index.cmp eq, %r, %ob_slot : index
+    %ob_next = scf.select %ob_mine, %outv, %ob : vector<2xf32>
+    %dkvec = vector.from_elements %dk0, %dk1 : vector<2xf32>
+    %db_next = scf.select %ob_mine, %dkvec, %db : vector<2xf32>
+    %gb_next = scf.select %ob_mine, %decay, %gb : f32
+    %ob_cl = index.constant 15 : index
+    %ob_full = index.cmp eq, %ob_slot, %ob_cl : index
+    %ob_last = index.cmp eq, %step, %last_step : index
+    %ob_flush = scalar.ori %ob_full, %ob_last : i1
+    scf.if %ob_flush {
+      %ob_live = index.cmp ule, %r, %ob_slot : index
+      scf.if %ob_live {
+        %ob_group = index.div %step, %crl : index
+        %ob_step0 = index.mul %ob_group, %crl : index
+        %ob_base = index.add %first, %ob_step0 : index
+        %ob_row_value = index.add %ob_base, %r : index
+        %ob_row = index.assume %ob_row_value [lt(%ob_row_value, %tokens)] : index
+        vector.store %ob_next, %out_view[%ob_row, %out_channel] : vector<2xf32>, view<[%tokens]x6144xf32>
+        %rb_step = index.add %ob_step0, %r : index
+        %rb_cw = index.constant 8 : index
+        %rb_in = index.cmp ult, %rb_step, %rb_cw : index
+        %rb_ok = scalar.andi %rb_in, %rank_ok : i1
+        scf.if %rb_ok {
+    %rb_row_w = index.constant 8 : index
+    %rb_row_s = index.mul %rank, %rb_row_w : index
+    %rb_row_v = index.add %rb_row_s, %rb_step : index
+    %rb_row_one = index.constant 1 : index
+    %rb_row_max = index.sub %bank_rows, %rb_row_one : index
+    %rb_row_c = index.min %rb_row_v, %rb_row_max : index
+    %rb_row = index.assume %rb_row_c [range(%rb_row_c, 0, 2147483646), lt(%rb_row_c, %bank_rows)] : index
+          vector.store %db_next, %bd_view[%rb_row, %out_channel] : vector<2xf32>, view<[%bank_rows]x6192xf32>
+          %rb_t0 = index.cmp eq, %tile, %c0 : index
+          %rb_g0 = index.cmp eq, %cg, %c0 : index
+          %rb_dw = scalar.andi %rb_t0, %rb_g0 : i1
+          scf.if %rb_dw {
+            %rb_dc0 = index.constant 6144 : index
+            %rb_dc1 = index.add %rb_dc0, %vh : index
+            %rb_dc = index.assume %rb_dc1 [range(%rb_dc1, 6144, 6191)] : index
+            view.store %gb_next, %bd_view[%rb_row, %rb_dc] : f32, view<[%bank_rows]x6192xf32>
+          }
+        }
+      }
+    }
+    scf.yield %n0, %n1, %nx_qv, %nx_kv, %nx_vv, %nx_qi, %nx_ki, %nx_al, %nx_be, %ob_next, %db_next, %gb_next : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<2xf32>, f32, f32, f32, f32, vector<2xf32>, vector<2xf32>, f32
+  }
+    %publish = func.call @g_gdn_publish(%metadata, %spans, %span) : (buffer, index, index) -> (i1)
+    scf.if %publish {
+    vector.store %final0, %next_view[%si0] : vector<8xf32>, view<786432xf32>
+    vector.store %final1, %next_view[%si1] : vector<8xf32>, view<786432xf32>
+    }
+  }
+  kernel.return
+}
+kernel.def export("g_gdn_pend") @g_gdn_pend(%spans: index, %layers: index) {
+  %c1 = index.constant 1 : index
+  %c256 = index.constant 256 : index
+  %steps = index.constant 8 : index
+  kernel.launch.config workgroups(%spans, %layers, %steps) workgroup_size(%c256, %c1, %c1) : index
+} launch(%tokens_arg: index, %spans_arg: index, %metadata: buffer, %committed: buffer, %origins: buffer, %arena: buffer, %bankk: buffer, %bankd: buffer) {
+  %span_id = kernel.workgroup.id<x> : index
+  %layer_id = kernel.workgroup.id<y> : index
+  %step_id = kernel.workgroup.id<z> : index
+  %step = index.assume %step_id [range(%step_id, 0, 7)] : index
+  %lane_id = kernel.workitem.id<x> : index
+  %tokens = index.assume %tokens_arg [range(%tokens_arg, 1, 8192)] : index
+  %spans = index.assume %spans_arg [range(%spans_arg, 1, 8192)] : index
+  %span = index.assume %span_id [lt(%span_id, %spans)] : index
+  %layer = index.assume %layer_id [range(%layer_id, 0, 65534)] : index
+  %lane = index.assume %lane_id [range(%lane_id, 0, 255)] : index
+  %zero = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c256 = index.constant 256 : index
+  %zero32 = scalar.constant 0 : i32
+  %true = scalar.constant true : i1
+  %active, %length, %start32, %row, %first = func.call @g_gdn_span(%metadata, %spans, %span) : (buffer, index, index) -> (i1, index, i32, index, index)
+  %publish = func.call @g_gdn_publish(%metadata, %spans, %span) : (buffer, index, index) -> (i1)
+  %layer_stride = index.constant 3268608 : offset
+  %layer_bytes = index.scale %layer, %layer_stride : index, offset -> offset
+  %spec = scalar.xori %publish, %true : i1
+  %mine = scalar.andi %active, %spec : i1
+  scf.if %mine {
+    %cactive, %clength, %cstart32, %crow, %cfirst = func.call @g_gdn_span(%committed, %spans, %span) : (buffer, index, index) -> (i1, index, i32, index, index)
+    %rank = func.call @g_gdn_spec_rank(%metadata, %spans, %span) : (buffer, index, index) -> (index)
+    %rank_cap = index.constant 32 : index
+    %rank_in = index.cmp ult, %rank, %rank_cap : index
+    %ok = scalar.andi %cactive, %rank_in : i1
+    %fw = index.constant 8 : index
+    %clen = index.min %clength, %fw : index
+    %n = scf.select %ok, %clen, %c0 : index
+    %reader, %writer, %fresh = func.call @g_gdn_slots(%origins, %row, %start32, %layer_bytes) : (buffer, index, i32, offset) -> (offset, offset, i1)
+    %pw_z = index.constant 0 : offset
+    %pw_rb, %pw_wb, %pw_fr = func.call @g_gdn_slots(%origins, %row, %start32, %pw_z) : (buffer, index, i32, offset) -> (offset, offset, i1)
+    %pw_lb = index.constant 527616 : offset
+    %pw_lo = index.scale %layer, %pw_lb : index, offset -> offset
+    %pw_pb = index.constant 156893184 : offset
+    %pw_a0 = index.add %pw_wb, %pw_pb : offset
+    %pw_at = index.add %pw_a0, %pw_lo : offset
+    %pw_hdr = buffer.view %arena[%pw_at] : buffer -> view<4xi32>
+    %pw_k_off = index.constant 256 : offset
+    %pw_k_at = index.add %pw_at, %pw_k_off : offset
+    %pw_k = buffer.view %arena[%pw_k_at] : buffer -> view<16x2048xf32>
+    %pw_d_off = index.constant 131328 : offset
+    %pw_d_at = index.add %pw_at, %pw_d_off : offset
+    %pw_d = buffer.view %arena[%pw_d_at] : buffer -> view<16x6192xf32>
+    %pw_b32 = view.load %pw_hdr[1] : view<4xi32> -> i32
+    %pw_bb = scalar.assume %pw_b32 [range(%pw_b32, 0, 8)] : i32
+    %pw_base = index.cast %pw_bb : i32 to index
+    %pw_count = index.add %pw_base, %n : index
+    %dst_row_v = index.add %pw_base, %step : index
+    %dst_row = index.assume %dst_row_v [range(%dst_row_v, 0, 15)] : index
+    %s0 = index.cmp eq, %step, %c0 : index
+    %l0 = index.cmp eq, %lane, %c0 : index
+    %first_lane = scalar.andi %s0, %l0 : i1
+    scf.if %first_lane {
+      %n_i = index.cast %pw_count : index to i32
+      view.store %n_i, %pw_hdr[0] : i32, view<4xi32>
+    }
+    %in = index.cmp ult, %step, %n : index
+    scf.if %in {
+      %bank_rows_w = index.constant 8 : index
+      %bank_rows_c = index.constant 32 : index
+      %bank_rows_s = index.min %spans, %bank_rows_c : index
+      %bank_rows = index.mul %bank_rows_s, %bank_rows_w : index
+      %bk_view_rb = index.constant 8192 : offset
+      %bk_view_lb = index.scale %bank_rows, %bk_view_rb : index, offset -> offset
+      %bk_view_at = index.scale %layer, %bk_view_lb : index, offset -> offset
+      %bk_view = buffer.view %bankk[%bk_view_at] : buffer -> view<[%bank_rows]x2048xf32>
+      %bd_view_rb = index.constant 24768 : offset
+      %bd_view_lb = index.scale %bank_rows, %bd_view_rb : index, offset -> offset
+      %bd_view_at = index.scale %layer, %bd_view_lb : index, offset -> offset
+      %bd_view = buffer.view %bankd[%bd_view_at] : buffer -> view<[%bank_rows]x6192xf32>
+      %br_w = index.constant 8 : index
+      %br_s = index.mul %rank, %br_w : index
+      %br_v = index.add %br_s, %step : index
+      %br_one = index.constant 1 : index
+      %br_max = index.sub %bank_rows, %br_one : index
+      %br_c = index.min %br_v, %br_max : index
+      %br = index.assume %br_c [range(%br_c, 0, 2147483646), lt(%br_c, %bank_rows)] : index
+      %pw_k_n4 = index.constant 512 : index
+      scf.for %pw_k_i = [%lane to %pw_k_n4 step %c256] {
+        %pw_k_ib = index.assume %pw_k_i [range(%pw_k_i, 0, 511)] : index
+        %pw_k_e = index.mul %pw_k_ib, %c4 : index
+        %pw_k_eb = index.assume %pw_k_e [range(%pw_k_e, 0, 2044)] : index
+        %pw_k_v = vector.load %bk_view[%br, %pw_k_eb] : view<[%bank_rows]x2048xf32> -> vector<4xf32>
+        vector.store %pw_k_v, %pw_k[%dst_row, %pw_k_eb] : vector<4xf32>, view<16x2048xf32>
+      }
+      %pw_d_n4 = index.constant 1548 : index
+      scf.for %pw_d_i = [%lane to %pw_d_n4 step %c256] {
+        %pw_d_ib = index.assume %pw_d_i [range(%pw_d_i, 0, 1547)] : index
+        %pw_d_e = index.mul %pw_d_ib, %c4 : index
+        %pw_d_eb = index.assume %pw_d_e [range(%pw_d_e, 0, 6188)] : index
+        %pw_d_v = vector.load %bd_view[%br, %pw_d_eb] : view<[%bank_rows]x6192xf32> -> vector<4xf32>
+        vector.store %pw_d_v, %pw_d[%dst_row, %pw_d_eb] : vector<4xf32>, view<16x6192xf32>
+      }
+    }
+  }
+  kernel.return
+}
+kernel.def export("g_gdn_flush") @g_gdn_flush(%spans: index, %layers: index) {
+  %c1 = index.constant 1 : index
+  %c256 = index.constant 256 : index
+  %parts = index.constant 1 : index
+  kernel.launch.config workgroups(%spans, %layers, %parts) workgroup_size(%c256, %c1, %c1) : index
+} launch(%tokens_arg: index, %spans_arg: index, %metadata: buffer, %origins: buffer, %arena: buffer) {
+  %span_id = kernel.workgroup.id<x> : index
+  %layer_id = kernel.workgroup.id<y> : index
+  %part_id = kernel.workgroup.id<z> : index
+  %part = index.assume %part_id [range(%part_id, 0, 0)] : index
+  %lane_id = kernel.workitem.id<x> : index
+  %tokens = index.assume %tokens_arg [range(%tokens_arg, 1, 8192)] : index
+  %spans = index.assume %spans_arg [range(%spans_arg, 1, 8192)] : index
+  %span = index.assume %span_id [lt(%span_id, %spans)] : index
+  %layer = index.assume %layer_id [range(%layer_id, 0, 65534)] : index
+  %lane = index.assume %lane_id [range(%lane_id, 0, 255)] : index
+  %zero = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c256 = index.constant 256 : index
+  %zero32 = scalar.constant 0 : i32
+  %true = scalar.constant true : i1
+  %false_c = scalar.constant false : i1
+  %active, %length, %start32, %row, %first = func.call @g_gdn_span(%metadata, %spans, %span) : (buffer, index, index) -> (i1, index, i32, index, index)
+  %publish = func.call @g_gdn_publish(%metadata, %spans, %span) : (buffer, index, index) -> (i1)
+  %layer_stride = index.constant 3268608 : offset
+  %layer_bytes = index.scale %layer, %layer_stride : index, offset -> offset
+  %mine = scalar.andi %active, %publish : i1
+  scf.if %mine {
+    %reader, %writer, %fresh = func.call @g_gdn_slots(%origins, %row, %start32, %layer_bytes) : (buffer, index, i32, offset) -> (offset, offset, i1)
+    %stale = scalar.xori %fresh, %true : i1
+    scf.if %stale {
+      %pf_z = index.constant 0 : offset
+      %pf_rb, %pf_wb, %pf_fr = func.call @g_gdn_slots(%origins, %row, %start32, %pf_z) : (buffer, index, i32, offset) -> (offset, offset, i1)
+      %pf_lb = index.constant 527616 : offset
+      %pf_lo = index.scale %layer, %pf_lb : index, offset -> offset
+      %pf_pb = index.constant 156893184 : offset
+      %pf_a0 = index.add %pf_rb, %pf_pb : offset
+      %pf_at = index.add %pf_a0, %pf_lo : offset
+      %pf_hdr = buffer.view %arena[%pf_at] : buffer -> view<4xi32>
+      %pf_k_off = index.constant 256 : offset
+      %pf_k_at = index.add %pf_at, %pf_k_off : offset
+      %pf_k = buffer.view %arena[%pf_k_at] : buffer -> view<16x2048xf32>
+      %pf_d_off = index.constant 131328 : offset
+      %pf_d_at = index.add %pf_at, %pf_d_off : offset
+      %pf_d = buffer.view %arena[%pf_d_at] : buffer -> view<16x6192xf32>
+      %n32 = view.load %pf_hdr[0] : view<4xi32> -> i32
+      %nb = scalar.assume %n32 [range(%n32, 0, 16)] : i32
+      %n = index.cast %nb : i32 to index
+      %has = index.cmp ugt, %n, %c0 : index
+      scf.if %has {
+        // the first live publishing span reading this slot flushes it
+        %reader64 = func.call @g_gdn_reader64(%origins, %row, %start32) : (buffer, index, i32) -> (i64)
+        %dup = scf.for %o = [%c0 to %span step %c1](%d = %false_c : i1) -> (i1) {
+          %ob = index.assume %o [lt(%o, %spans)] : index
+          %oa, %ol, %os32, %orow, %of = func.call @g_gdn_span(%metadata, %spans, %ob) : (buffer, index, index) -> (i1, index, i32, index, index)
+          %op = func.call @g_gdn_publish(%metadata, %spans, %ob) : (buffer, index, index) -> (i1)
+          %or64 = func.call @g_gdn_reader64(%origins, %orow, %os32) : (buffer, index, i32) -> (i64)
+          %olive = scalar.andi %oa, %op : i1
+          %ozero = scalar.cmpi eq, %os32, %zero32 : i32
+          %ostale = scalar.xori %ozero, %true : i1
+          %oread = scalar.andi %olive, %ostale : i1
+          %osame = scalar.cmpi eq, %or64, %reader64 : i64
+          %ohit = scalar.andi %oread, %osame : i1
+          %d1 = scalar.ori %d, %ohit : i1
+          scf.yield %d1 : i1
+        }
+        %go = scalar.xori %dup, %true : i1
+        scf.if %go {
+          %state_view = buffer.view %arena[%reader] : buffer -> view<786432xf32>
+          %cdk = index.constant 128 : index
+          %cdv = index.constant 128 : index
+          %chk = index.constant 16 : index
+          %per = index.constant 768 : index
+          %part_base = index.constant 196608 : index
+          %pb = index.mul %part, %part_base : index
+          scf.for %it = [%c0 to %per step %c1] {
+            %iw = index.mul %it, %c256 : index
+            %i0 = index.add %pb, %iw : index
+            %i = index.add %i0, %lane : index
+            %e_v = index.mul %i, %c4 : index
+            %e = index.assume %e_v [range(%e_v, 0, 786428)] : index
+            %col_v = index.div %e, %cdk : index
+            %col = index.assume %col_v [range(%col_v, 0, 6143)] : index
+            %a4_v = index.rem %e, %cdk : index
+            %a4 = index.assume %a4_v [range(%a4_v, 0, 124)] : index
+            %vh_v = index.div %col, %cdv : index
+            %vh = index.assume %vh_v [range(%vh_v, 0, 47)] : index
+            %kh = index.rem %vh, %chk : index
+            %kb = index.mul %kh, %cdk : index
+            %krow_v = index.add %kb, %a4 : index
+            %krow = index.assume %krow_v [range(%krow_v, 0, 2044)] : index
+            %dcol_c = index.constant 6144 : index
+            %dcol_v = index.add %dcol_c, %vh : index
+            %dcol = index.assume %dcol_v [range(%dcol_v, 6144, 6191)] : index
+            %s0 = vector.load %state_view[%e] : view<786432xf32> -> vector<4xf32>
+            %sf = scf.for %p = [%c0 to %n step %c1](%s = %s0 : vector<4xf32>) -> (vector<4xf32>) {
+              %pp = index.assume %p [range(%p, 0, 15)] : index
+              %kv = vector.load %pf_k[%pp, %krow] : view<16x2048xf32> -> vector<4xf32>
+              %dk = view.load %pf_d[%pp, %col] : view<16x6192xf32> -> f32
+              %dec = view.load %pf_d[%pp, %dcol] : view<16x6192xf32> -> f32
+              %dkv = vector.splat %dk : vector<4xf32>
+              %decay_vector = vector.splat %dec : vector<4xf32>
+              %sd = vector.mulf %s, %decay_vector : vector<4xf32>
+              %nx = vector.fmaf %kv, %dkv, %sd : vector<4xf32>
+              scf.yield %nx : vector<4xf32>
+            }
+            vector.store %sf, %state_view[%e] : vector<4xf32>, view<786432xf32>
+          }
+        }
+      }
+    }
+  }
+  kernel.return
+}
+kernel.def export("g_gdn_pend_clear") @g_gdn_pend_clear(%spans: index, %layers: index) {
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  kernel.launch.config workgroups(%spans, %layers, %c1) workgroup_size(%c32, %c1, %c1) : index
+} launch(%tokens_arg: index, %spans_arg: index, %metadata: buffer, %origins: buffer, %arena: buffer) {
+  %span_id = kernel.workgroup.id<x> : index
+  %layer_id = kernel.workgroup.id<y> : index
+  %lane_id = kernel.workitem.id<x> : index
+  %tokens = index.assume %tokens_arg [range(%tokens_arg, 1, 8192)] : index
+  %spans = index.assume %spans_arg [range(%spans_arg, 1, 8192)] : index
+  %span = index.assume %span_id [lt(%span_id, %spans)] : index
+  %layer = index.assume %layer_id [range(%layer_id, 0, 65534)] : index
+  %lane = index.assume %lane_id [range(%lane_id, 0, 31)] : index
+  %zero = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c256 = index.constant 256 : index
+  %zero32 = scalar.constant 0 : i32
+  %true = scalar.constant true : i1
+  %active, %length, %start32, %row, %first = func.call @g_gdn_span(%metadata, %spans, %span) : (buffer, index, index) -> (i1, index, i32, index, index)
+  %publish = func.call @g_gdn_publish(%metadata, %spans, %span) : (buffer, index, index) -> (i1)
+  %layer_stride = index.constant 3268608 : offset
+  %layer_bytes = index.scale %layer, %layer_stride : index, offset -> offset
+  %l0 = index.cmp eq, %lane, %c0 : index
+  %live = scalar.andi %active, %publish : i1
+  %mine = scalar.andi %live, %l0 : i1
+  scf.if %mine {
+    %reader, %writer, %fresh = func.call @g_gdn_slots(%origins, %row, %start32, %layer_bytes) : (buffer, index, i32, offset) -> (offset, offset, i1)
+    %cw_z = index.constant 0 : offset
+    %cw_rb, %cw_wb, %cw_fr = func.call @g_gdn_slots(%origins, %row, %start32, %cw_z) : (buffer, index, i32, offset) -> (offset, offset, i1)
+    %cw_lb = index.constant 527616 : offset
+    %cw_lo = index.scale %layer, %cw_lb : index, offset -> offset
+    %cw_pb = index.constant 156893184 : offset
+    %cw_a0 = index.add %cw_wb, %cw_pb : offset
+    %cw_at = index.add %cw_a0, %cw_lo : offset
+    %cw_hdr = buffer.view %arena[%cw_at] : buffer -> view<4xi32>
+    %cw_k_off = index.constant 256 : offset
+    %cw_k_at = index.add %cw_at, %cw_k_off : offset
+    %cw_k = buffer.view %arena[%cw_k_at] : buffer -> view<16x2048xf32>
+    %cw_d_off = index.constant 131328 : offset
+    %cw_d_at = index.add %cw_at, %cw_d_off : offset
+    %cw_d = buffer.view %arena[%cw_d_at] : buffer -> view<16x6192xf32>
+    view.store %zero32, %cw_hdr[0] : i32, view<4xi32>
+    %stale = scalar.xori %fresh, %true : i1
+    scf.if %stale {
+      %cr_z = index.constant 0 : offset
+      %cr_rb, %cr_wb, %cr_fr = func.call @g_gdn_slots(%origins, %row, %start32, %cr_z) : (buffer, index, i32, offset) -> (offset, offset, i1)
+      %cr_lb = index.constant 527616 : offset
+      %cr_lo = index.scale %layer, %cr_lb : index, offset -> offset
+      %cr_pb = index.constant 156893184 : offset
+      %cr_a0 = index.add %cr_rb, %cr_pb : offset
+      %cr_at = index.add %cr_a0, %cr_lo : offset
+      %cr_hdr = buffer.view %arena[%cr_at] : buffer -> view<4xi32>
+      %cr_k_off = index.constant 256 : offset
+      %cr_k_at = index.add %cr_at, %cr_k_off : offset
+      %cr_k = buffer.view %arena[%cr_k_at] : buffer -> view<16x2048xf32>
+      %cr_d_off = index.constant 131328 : offset
+      %cr_d_at = index.add %cr_at, %cr_d_off : offset
+      %cr_d = buffer.view %arena[%cr_d_at] : buffer -> view<16x6192xf32>
+      view.store %zero32, %cr_hdr[0] : i32, view<4xi32>
+    }
+  }
+  kernel.return
+}

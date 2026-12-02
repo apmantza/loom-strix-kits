@@ -1,0 +1,22 @@
+[
+[
+"    %hpc0 = index.min %hpr0, %hbl : index\n",
+"    %hpc0 = index.min %hpr0, %hpr0 : index\n"
+],
+[
+"    %hpc1 = index.min %hpr1, %hbl : index\n",
+"    %hpc1 = index.min %hpr1, %hpr1 : index\n"
+],
+[
+"    %hpc2 = index.min %hpr2, %hbl : index\n",
+"    %hpc2 = index.min %hpr2, %hpr2 : index\n"
+],
+[
+"    %hpc3 = index.min %hpr3, %hbl : index\n",
+"    %hpc3 = index.min %hpr3, %hpr3 : index\n"
+],
+[
+"    %hpc4 = index.min %hpr4, %hbl : index\n",
+"    %hpc4 = index.min %hpr4, %hpr4 : index\n"
+]
+]
