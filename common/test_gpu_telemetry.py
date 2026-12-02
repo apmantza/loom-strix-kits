@@ -90,6 +90,35 @@ with tempfile.TemporaryDirectory() as root:
          and "clock 2.184 (p10 2.184" in outs[1])
 
 with tempfile.TemporaryDirectory() as root:
+    # HRX-like E1033: a counter stage at ~2 % GPU duty (q565, 12-02) had no sample at busy >= 50 %, and the summary printed the
+    # all-sample median as 'while busy: ... clock 0.917', idle clock read as a busy clock. With no busy sample: no busy clock from
+    # the summary line, busy_clock(), or events_summary's cycles clock (tel.tsv first, then the tel.txt regex); a run with one busy
+    # sample keeps its busy clock (control)
+    sys.path.insert(0, HERE)
+    import gpu_telemetry as gt0
+    import events_summary
+    for name, busy_at in (("idle", None), ("onebusy", 4)):
+        d = os.path.join(root, name)
+        os.makedirs(d)
+        tsv = os.path.join(d, "tel.tsv")
+        rows = [(1000 + i * 0.1, 26 if i == 3 else (60 if i == busy_at else 5), 2.500 if i == busy_at else 0.700 + 0.01 * i)
+                for i in range(9)]
+        open(tsv, "w").write("".join(f"{t:.2f}\t{b}\t31.1\t{c:.3f}\t61\t1850\t1000\t736\t76\t1.3\t100\t0\n" for t, b, c in rows))
+        out = run("summary", tsv, name)[1]
+        open(os.path.join(d, "tel.txt"), "w").write(out)
+        if busy_at is None:
+            case("no busy sample: the summary says so with the max busy and gives no busy clock",
+                 "while busy: no busy sample (max busy 26 %), no busy clock; all samples, idle included:" in out
+                 and "clock 0." not in out)
+            case("no busy sample: busy_clock() is None (not the all-sample median)", gt0.busy_clock(tsv) is None)
+            os.remove(tsv)   # events_summary then reads tel.txt's 'while busy: ... clock N': it must find none
+            case("no busy sample: events_summary's cycles clock is missing from tel.tsv and from tel.txt",
+                 events_summary.busy_clock(d) == (None, None))
+        else:
+            case("one busy sample (control): its clock is the busy clock in the summary and busy_clock()",
+                 "while busy: power 31.10" in out and "clock 2.500 (p10 2.500" in out and gt0.busy_clock(tsv) == 2.5)
+
+with tempfile.TemporaryDirectory() as root:
     # E371: a pp_dpm table caught mid-transition has no '*' level; a 0 clock must not drag the p10 to 0
     fake_sysfs(root, fclk_active=False)
     tsv, rows = recorded(root)

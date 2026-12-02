@@ -47,7 +47,8 @@ usage: gpu_telemetry.py [--root DIR] record OUT.tsv [--pid PID] [--cpu-max CORES
            (a column the machine does not expose is empty; the first sample's CPU columns are empty: they are deltas)
        gpu_telemetry.py [--root DIR] summary OUT.tsv [LABEL] [--cpu-max CORES] [--gpu-max PCT]   medians and p10 / p90 over the samples with
            busy >= 50 %, the busy share, and the CPU line (`cpu: unknown` for a file recorded without CPU columns); the clock
-           with 3 decimals (the recorded 1 MHz: 2 decimals stepped 0.46 %, HRX-like E624; summaries before 11-26 have 2)
+           with 3 decimals (the recorded 1 MHz: 2 decimals stepped 0.46 %, HRX-like E624; summaries before 11-26 have 2); with no
+           busy sample it says 'no busy sample (max busy N %), no busy clock' and labels the all-sample medians (HRX-like E1033)
        gpu_telemetry.py [--root DIR] temp                       the edge temperature now, in whole C (a bench's thermal start gate)
 --root: the directory that holds sys/ and proc/ (default /; a test points it at a fake tree). Exit 2 when no GPU card is found."""
 import glob
@@ -336,19 +337,20 @@ def samples(path):
     return rows, [r for r in rows if int(r[1]) >= 50]
 
 
-def busy_values(rows, busy, i):
-    """column i over the busy samples (all samples when none is busy), as the summary's medians use them"""
-    xs = [float(r[i]) for r in busy] or [float(r[i]) for r in rows]
+def busy_values(rows, i):
+    """column i over ROWS (the summary passes the busy samples, or all samples on its explicit no-busy line)"""
+    xs = [float(r[i]) for r in rows]
     if i >= 5:   # a pp_dpm_* table caught mid-transition shows no active level (0): not a clock (E371)
         xs = [x for x in xs if x > 0] or [0.0]
     return xs
 
 
 def busy_clock(path):
-    """the median shader clock while busy (GHz) at the recorded 1 MHz resolution, or None without samples
-    (events_summary's cycles table: HRX-like E624, tel.txt's 2-decimal clock stepped 0.46 % against a 0.27 % lane floor)"""
-    rows, busy = samples(path)
-    return statistics.median(busy_values(rows, busy, 3)) if rows else None
+    """the median shader clock while busy (GHz) at the recorded 1 MHz resolution, or None without a busy sample
+    (events_summary's cycles table: HRX-like E624, tel.txt's 2-decimal clock stepped 0.46 % against a 0.27 % lane floor).
+    None, never the all-sample median, when no sample reached busy >= 50 %: that median is idle clock (HRX-like E1033)."""
+    _, busy = samples(path)
+    return statistics.median(busy_values(busy, 3)) if busy else None
 
 
 def summary(path, label="", cpu_max=2.0, gpu_max=1.0):
@@ -358,16 +360,25 @@ def summary(path, label="", cpu_max=2.0, gpu_max=1.0):
         return 1
     q = lambda xs, f: sorted(xs)[min(len(xs) - 1, int(f * len(xs)))]
 
+    # no busy sample (HRX-like E1033: a 2 %-duty counter stage read 'while busy ... clock 0.917' from the all-sample median, idle
+    # clock): say so and print no busy clock; the all-sample medians follow under another name ('sclk', not 'clock N') so the
+    # parsers of 'while busy: ... clock N' (events_summary, agent_ab_summary) find no clock and refuse, never read idle as busy
+    src = busy or rows
+
     def col(i, d=2):
-        xs = busy_values(rows, busy, i)
+        xs = busy_values(src, i)
         return f"{statistics.median(xs):.{d}f} (p10 {q(xs, 0.1):.{d}f}, p90 {q(xs, 0.9):.{d}f})"
     more = ""
     if all(len(r) >= 9 and r[5] for r in rows):
         more = f"; fclk {col(5)} MHz, mclk {col(6)} MHz, socclk {col(7)} MHz"
         if all(r[8] for r in rows):
             more += f", cpu {col(8)} C"
-    print(f"  telemetry {label}: {len(rows)} samples, busy >= 50 % in {len(busy) / len(rows):.0%}; while busy: power {col(2)} W, "
-          f"clock {col(3, 3)} GHz, temp {col(4)} C" + more)
+    head = f"  telemetry {label}: {len(rows)} samples, busy >= 50 % in {len(busy) / len(rows):.0%}; "
+    if busy:
+        print(head + f"while busy: power {col(2)} W, clock {col(3, 3)} GHz, temp {col(4)} C" + more)
+    else:
+        print(head + f"while busy: no busy sample (max busy {max(int(r[1]) for r in rows)} %), no busy clock; all samples, idle "
+              f"included: power {col(2)} W, sclk {col(3, 3)} GHz, temp {col(4)} C" + more)
     print(gpu_line(clients_path(path), label, gpu_max))
     print(cpu_line(rows, label, cpu_max))
     return 0
