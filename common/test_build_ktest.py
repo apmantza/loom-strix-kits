@@ -4,6 +4,9 @@ scripts, stubbed kit/build.py, cand_lint.py, make_kernel_tests.py and run_kernel
     the build because PKG/model.json exists forgot the rejection);
   - build.sh not forwarding LINT_ALLOW / LINT_ACCEPT to cand_lint (verify r2 V10 / V11: the untouched-kernel verdict silently
     unjudged);
+  - a candidate that retires kernels on purpose (a matvec rows-table change: MISSING 7 / NEW 7) failing its own lint, so the
+    builder re-ran cand_lint --allow-missing by hand (HRX-like E1019 and drafter-1201, c61); LINT_ALLOW_MISSING admits named kernels
+    only: a pattern or a name it does not list must still fail;
   - ktest.sh not rerunning the full suite when the generator refuses a selection (exit 3, review R2), or selecting with a gate file
     made for another package or another build of it (F5 and its verify r2 residual);
   - a failed or interrupted generation leaving its partial inputs behind (11-26, HRX-like E625: generated .npy outlived their runs).
@@ -79,7 +82,7 @@ class Stub(unittest.TestCase):
         wr(os.path.join(t, "bin", "pgrep"), "#!/bin/sh\nexit 1\n")
         os.chmod(os.path.join(t, "bin", "pgrep"), 0o755)
         self.env = dict(os.environ, LSK_ENV=os.path.join(t, "env"), HOME=t, PATH=os.path.join(t, "bin") + ":" + os.environ["PATH"])
-        for k in ("VENV", "KIT_SRC", "EXTRA", "LINT_BASE", "LINT_ALLOW", "LINT_ACCEPT", "KTEST_CHANGED", "KTEST_BASE", "WORK", "STATE"):
+        for k in ("VENV", "KIT_SRC", "EXTRA", "LINT_BASE", "LINT_ALLOW", "LINT_ACCEPT", "LINT_ALLOW_MISSING", "KTEST_CHANGED", "KTEST_BASE", "WORK", "STATE"):
             self.env.pop(k, None)
 
     def tearDown(self):
@@ -112,6 +115,42 @@ class Build(Stub):
         self.assertIn(["--allow", "^a$"], [argv[i:i + 2] for i in range(len(argv))])
         self.assertIn(["--allow", "^b$"], [argv[i:i + 2] for i in range(len(argv))])
         self.assertIn(["--accept", "k:exposed:1->3,z:pf:kept->drain"], [argv[i:i + 2] for i in range(len(argv))])
+
+    def argv(self):
+        with open(os.path.join(self.work, "cand.lint.txt")) as f:
+            return json.loads(f.readline()[len("ARGV "):])
+
+    def test_allow_missing_names_forwarded_anchored(self):   # E1019 / c61: named retired kernels reach cand_lint as exact names
+        rc, out = self.run_sh("build.sh", "k", "cand", LINT_BASE="base", STUB_LINT="pass",
+                              LINT_ALLOW_MISSING="g_mv_q5_k_k17408_t8_q8 g_mv_q6_k_k17408_t8_q8")
+        self.assertEqual(rc, 0, out)
+        am = [v for f, v in zip(self.argv(), self.argv()[1:]) if f == "--allow-missing"]
+        self.assertEqual(am, ["^g_mv_q5_k_k17408_t8_q8$", "^g_mv_q6_k_k17408_t8_q8$"])
+        # the forwarded patterns, in the real judge: named kernels pass; an unnamed one and a longer name sharing the prefix fail
+        sys.path.insert(0, H)
+        import binary_gate
+        base = {k: ("f", k) for k in ("g_mv_q5_k_k17408_t8_q8", "g_mv_q6_k_k17408_t8_q8", "g_mv_q4_k_k17408_t8_q8")}
+        _, fails = binary_gate.judge(base, {}, {}, [], am)
+        self.assertEqual(fails, ["g_mv_q4_k_k17408_t8_q8: missing in the candidate"])
+        _, fails = binary_gate.judge({"g_mv_q5_k_k17408_t8_q8_r8": ("f", "x")}, {}, {}, [], am[:1])
+        self.assertEqual(len(fails), 2, fails)   # the longer name is not admitted, and the stale name matched nothing
+
+    def test_allow_missing_refuses_patterns(self):   # never a blanket: anything but a plain kernel name stops before the build
+        for bad in ("g_mv_.*", ".", "g_mv_q5_k_k17408_t8_q8,g_x", "^g_x$", "*"):
+            rc, out = self.run_sh("build.sh", "k", "cand", LINT_BASE="base", STUB_LINT="pass", LINT_ALLOW_MISSING=bad)
+            self.assertEqual(rc, 2, f"{bad!r}: {out}")
+            self.assertIn("LINT_ALLOW_MISSING", out)
+            self.assertFalse(os.path.exists(os.path.join(self.work, "cand.lint.txt")), bad)
+
+    def test_lint_allow_not_globbed(self):   # c61: an unquoted word loop globbed LINT_ALLOW over WORK's files ('g_a*' became 'g_ab')
+        wr(os.path.join(self.work, "g_ab"), "")
+        rc, out = self.run_sh("build.sh", "k", "cand", LINT_BASE="base", STUB_LINT="pass", LINT_ALLOW="g_a*")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([v for f, v in zip(self.argv(), self.argv()[1:]) if f == "--allow"], ["g_a*"])
+
+    def test_allow_missing_needs_lint_base(self):   # names with no lint to admit them into are a mistake, not a no-op
+        rc, out = self.run_sh("build.sh", "k", "cand", LINT_ALLOW_MISSING="g_x")
+        self.assertEqual(rc, 2, out)
 
     def test_lint_exit_decides_not_its_text(self):   # a lint that printed PASS and then failed is not a pass
         rc, out = self.run_sh("build.sh", "k", "cand", LINT_BASE="base", STUB_LINT="crash")
