@@ -1,0 +1,6 @@
+[
+[
+"    scf.yield %na0_3, %na1_3 : vector<8xf32>, vector<8xf32>\n",
+"    scf.yield %na1_3, %na0_3 : vector<8xf32>, vector<8xf32>\n"
+]
+]

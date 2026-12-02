@@ -1,0 +1,6 @@
+[
+[
+"    scf.yield %wsk_o0, %wsk_o1, %wsk_o2, %wsk_o3, %wsk_o4, %wsk_o5, %wsk_o6, %wsk_o7, %wsk_o8, %wsk_o9, %wsk_o10, %wsk_o11, %wsk_o12, %wsk_o13, %wsk_o14, %wsk_o15, %dqan_raw, %dqbn_raw, %x_rawn, %x_rawn1 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xi32>, vector<8xi32>, vector<32xf16>, vector<32xf16>\n",
+"    scf.yield %wsk_o0, %wsk_o1, %wsk_o2, %wsk_o3, %wsk_o4, %wsk_o5, %wsk_o6, %wsk_o7, %wsk_o8, %wsk_o9, %wsk_o10, %wsk_o11, %wsk_o12, %wsk_o13, %wsk_o14, %wsk_o15, %dqan_raw, %dqbn_raw, %x_rawp, %x_rawn1 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xi32>, vector<8xi32>, vector<32xf16>, vector<32xf16>\n"
+]
+]

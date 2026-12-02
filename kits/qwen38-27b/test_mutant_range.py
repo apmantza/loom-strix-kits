@@ -4,7 +4,10 @@ kernels its model reads, each mutant as the line replacements that made it). Rec
     the tool must call it OUT-OF-RANGE at the address it forms, and pass the value break that replaced it (vpfp);
   - E992 / q550: the read-ahead (stale, page1, kswap), fold-ring (frm1-4) and ctx-hoist (chm43, chm21) mutants that ran must pass, and
     the out-of-range forms built and retired on the way (t2-below, rb-noclamp, yield-page, q225's frm3, chmcl) must stay red;
-  - a mutant of a kernel no model owns, of two kernels, or identical to its candidate must be refused (the gate fails closed).
+  - a mutant of a kernel no model owns, of two kernels, or identical to its candidate must be refused (the gate fails closed);
+  - HRX-like c60 / q585: the 256-row GEMMs carry `target(@rdna3)` (the kernel cut missed them: every GEMM mutant read as text outside
+    kernels); xstale / xswap (activation carries re-routed in the k loop's yield) must pass, an accumulator / weight-carry / clamp
+    change must stay red, and a loaded value that reaches an address must be red (the taint is live, not vacuous).
 usage: python3 -m unittest kits/qwen38-27b/test_mutant_range.py   (~1 min of CPU)"""
 import json
 import os
@@ -85,6 +88,32 @@ class MutantRange(unittest.TestCase):
 
     def test_ctx_hoist_unclamped_map_is_red(self):
         self.assertVerdict("ch", "chmcl", 1, "map index 163 (hpb4) >= blocks 163")
+
+    # q585's GEMM mutants (gemm_x_carry; gx = live-recipe + GEMM_F16_XCLAMP's g_gemm_f16_store_m256 and the unmodelled g_gemm_f16_store)
+    def test_gemm_x_carry_mutants_pass(self):
+        self.assertVerdict("gx", "xstale", 0, "IN-RANGE (gemm_x_carry): 1 changed line (the k loop's yield), activation carries "
+                                              "['x_rawn', 'x_rawn1'] -> ['cr_x', 'cr_x1']; 48 loads seeded")
+        self.assertVerdict("gx", "xswap", 0, "IN-RANGE (gemm_x_carry)")
+
+    def test_gemm_x_carry_other_changes_are_red(self):
+        self.assertVerdict("gx", "yield-acc", 1, "yield operand 0 wsk_o0 -> wsk_o1: only the activation carries may change")
+        self.assertVerdict("gx", "yield-w", 1, "yield operand 16 dqan_raw -> dqbn_raw")
+        self.assertVerdict("gx", "xnew", 1, "yield operand 18 x_rawn -> x_rawp")
+        self.assertVerdict("gx", "yield-wx", 1, "yield operand 16 dqan_raw -> x_rawn")   # a carry name in a weight position
+        self.assertVerdict("gx", "xns2", 1, "changed line is not the k loop's own yield")
+
+    def test_gemm_x_carry_taint_reaches_address_is_red(self):
+        # both programs feed a loaded carry into the activation address: the sink must be found (and the mutant refused)
+        leak = [("    %x_kob = index.scale %x_ko, %x_two : index, offset -> offset\n",
+                 "    %x_kob = index.scale %cr_x, %x_two : index, offset -> offset\n")]
+        cand = self.program("gx", extra=leak)
+        mut = self.program("gx", "xswap", extra=leak)
+        p = subprocess.run([sys.executable, "-I", TOOL, cand, mut], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertIn("address / loop-bound sink(s) reached by loaded data", p.stdout)
+
+    def test_gemm_unmodelled_kernel_is_refused(self):
+        self.assertVerdict("gx", "unmodelled-store", 1, "g_gemm_f16_store: no model recognises")
 
     # the gate fails closed
     def test_unmodelled_kernel_is_refused(self):

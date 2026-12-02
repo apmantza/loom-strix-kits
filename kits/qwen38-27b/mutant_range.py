@@ -19,12 +19,15 @@ Models (one per mutated mechanism; each was a separate checker before c47):
   gdn_fold_ring     g_gdn_recurrence_rec, GDN_FOLD_RING: the ring header's base / force lines; a fixed point over header values keeps
                     every pending row a row the candidate touches (q550 frm1-4).
   dfl_ctx_hoist     g_dfl_ctx_split, DFL_CTX_HOIST: the page-select chain and map clamps, every context / split / key (q550 chm43 / chm21).
+  gemm_x_carry      g_gemm_*_m256 (any 256-row GEMM with the carried activation prefetch, e.g. GEMM_F16_XCLAMP): a data-only re-route of
+                    the k loop's activation carries in its yield; every load seeded, the mutant reaches no sink the candidate does not
+                    (the wave skip's two branch conditions), and every sink is a branch condition (HRX-like c60, q585 xstale).
 """
 import re
 import sys
 
 M64 = 1 << 64
-KERNEL = re.compile(r'(?ms)^kernel\.def export\("(\w+)"\) @\1\(.*?\n\} launch\(.*?\n\}\n')
+KERNEL = re.compile(r'(?ms)^kernel\.def (?:target\(@\w+\) )?export\("(\w+)"\) @\1\(.*?\n\} launch\(.*?\n\}\n')   # GEMMs carry target(@rdna3|4)
 
 
 class OutOfRange(Exception):
@@ -40,7 +43,7 @@ def text(p):
 
 
 def kernel(t, name):
-    m = re.search(rf'(?ms)^kernel\.def export\("{name}"\) @{name}\(.*?\n\}} launch\(.*?\n\}}\n', t)
+    m = re.search(rf'(?ms)^kernel\.def (?:target\(@\w+\) )?export\("{name}"\) @{name}\(.*?\n\}} launch\(.*?\n\}}\n', t)
     if not m:
         bad(f"{name} not found")
     return m
@@ -650,11 +653,79 @@ def ctx_hoist(tc, tm, opts):
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------
+# gemm_x_carry (the 256-row GEMMs' carried activation prefetch: GEMM_F16_XCLAMP and the X_CLAMP formats, or the scf.if form)
+XC_ITER = re.compile(r"%cr_x = %x_rawp : vector<32xf16>, %cr_x1 = %x_rawp1 : vector<32xf16>")
+XC_NAMES = {"cr_x", "cr_x1", "x_rawn", "x_rawn1"}
+XC_LOAD = re.compile(r"^\s*%(\w+) = (?:vector\.load|view\.load|vector\.fragment\.load<\w+>|buffer\.load)\s")
+
+
+def x_carry_claims(kc):
+    return sum(1 for l in kc if XC_ITER.search(l) and " = scf.for %step = " in l) == 1
+
+
+def x_carry(tc, tm, opts):
+    """(1) text: same line count; exactly one changed line, the k loop's own yield (the `scf.yield` one level inside the scf.for that
+    carries %cr_x / %cr_x1), its types and every operand outside the two activation-carry positions unchanged; the carries take
+    names from {%cr_x, %cr_x1, %x_rawn, %x_rawn1} (a stale or swapped tile: a value break). (2) taint from every load in the kernel
+    (global, LDS, fragment), in the candidate and in the mutant: the mutant's sinks are the candidate's (by line), and each is an
+    scf.if condition (a branch both of whose paths the candidate takes, with addresses no load feeds): no address or loop bound."""
+    name = opts["kernel"]
+    kc, km = same_but(tc, tm, name)
+    if len(kc) != len(km):
+        bad("the mutant adds or removes lines")
+    changed = [i for i in range(len(kc)) if kc[i] != km[i]]
+    if len(changed) != 1:
+        bad(f"{len(changed)} changed lines: the model admits one (the k loop's yield)")
+    i = changed[0]
+    fl = [j for j, l in enumerate(kc) if XC_ITER.search(l) and " = scf.for %step = " in l]
+    if len(fl) != 1:
+        bad("the candidate's k loop with the activation carries not found exactly once")
+    f = fl[0]
+    ind = len(kc[f]) - len(kc[f].lstrip())
+    iters = re.findall(r"%(\w+) = %\w+ :", re.search(r"\]\((.*)\) ->", kc[f]).group(1))
+    end = next((j for j in range(f + 1, len(kc)) if kc[j] == " " * ind + "}"), None)
+    yl = [j for j in range(f + 1, end or f) if kc[j].startswith(" " * (ind + 2) + "scf.yield ")]
+    if end is None or yl != [i]:
+        bad(f"changed line is not the k loop's own yield: {km[i].strip()[:140]}")
+    oc, tyc = kc[i].strip()[len("scf.yield "):].split(" : ", 1)
+    om, tym = km[i].strip()[len("scf.yield "):].split(" : ", 1) if km[i].strip().startswith("scf.yield ") else ("", "")
+    oc, om = [o.lstrip("%") for o in oc.split(", ")], [o.lstrip("%") for o in om.split(", ")]
+    if tyc != tym or len(oc) != len(iters) or len(om) != len(oc):
+        bad(f"the k loop's yield changed shape: {km[i].strip()[:140]}")
+    pos = {iters.index("cr_x"), iters.index("cr_x1")}
+    for j, (a, b) in enumerate(zip(oc, om)):
+        if a != b and (j not in pos or b not in XC_NAMES):
+            bad(f"yield operand {j} {a} -> {b}: only the activation carries may change, to one of {sorted(XC_NAMES)}")
+    def sinks(lines):
+        seeds = [m.group(1) for l in lines for m in [XC_LOAD.match(l)] if m]
+        _, nt, s = taint_check(lines, seeds)
+        return len(seeds), nt, s
+    nsc, _, sc = sinks(kc)
+    nsm, ntm, sm = sinks(km)
+    other = [x for x in sc + sm if x[1] != "scf.if condition"]
+    if other:
+        for n, why, s in other[:8]:
+            print(f"  sink line {n}: {why}: {s[:140]}")
+        bad(f"{len(other)} address / loop-bound sink(s) reached by loaded data")
+    new = sorted({(n, s) for n, _, s in sm} - {(n, s) for n, _, s in sc})
+    if new:
+        for n, s in new[:8]:
+            print(f"  new sink line {n}: {s[:140]}")
+        bad(f"the mutant reaches {len(new)} branch condition(s) the candidate's loaded data does not")
+    return (f"1 changed line (the k loop's yield), activation carries {[oc[j] for j in sorted(pos)]} -> {[om[j] for j in sorted(pos)]}; "
+            f"{nsm} loads seeded, {ntm} tainted values, {len(sm)} sink(s), all branch conditions the candidate has: the mutant's "
+            f"addresses are the candidate's unchanged address graph")
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------
 MODELS = {  # changed kernel -> [(model name, claims(candidate kernel lines), check(cand text, mutant text, opts))]
     "g_attention_vsplit": [("vsplit_page_row", page_row_claims, page_row), ("vsplit_readahead", readahead_claims, readahead)],
     "g_gdn_recurrence_rec": [("gdn_fold_ring", fold_ring_claims, fold_ring)],
     "g_dfl_ctx_split": [("dfl_ctx_hoist", ctx_hoist_claims, ctx_hoist)],
 }
+MODEL_PATTERNS = [  # (kernel-name regex, models): families whose kernels share one emitted form
+    (re.compile(r"^g_gemm_\w+_m256(_\w+)?$"), [("gemm_x_carry", x_carry_claims, x_carry)]),
+]
 
 
 def check(cand, mut, opts=None):
@@ -662,11 +733,12 @@ def check(cand, mut, opts=None):
     tc, tm = text(cand), text(mut)
     name = changed_kernel(tc, tm)
     kc = kernel(tc, name).group(0).split("\n")
-    claim = [(mn, fn) for mn, cl, fn in MODELS.get(name, []) if cl(kc)]
+    models = MODELS.get(name, []) + [m for pat, ms in MODEL_PATTERNS if pat.match(name) for m in ms]
+    claim = [(mn, fn) for mn, cl, fn in models if cl(kc)]
     if len(claim) != 1:
         bad(f"{name}: {'no model' if not claim else 'more than one model (' + ', '.join(c[0] for c in claim) + ')'} recognises the "
             f"candidate's kernel: a mutant of it cannot be range-checked (add a model before running it on the GPU)")
-    return claim[0][0], claim[0][1](tc, tm, opts or {})
+    return claim[0][0], claim[0][1](tc, tm, dict(opts or {}, kernel=name))
 
 
 def main(argv):
