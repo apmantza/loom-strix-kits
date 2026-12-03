@@ -7,6 +7,10 @@ set -u -o pipefail
 p=$(lsk_pkg "${2:?package}"); OUT=$(realpath -m "${3:?out dir}"); mkdir -p "$OUT"
 [ -n "${LOOM_SKILLS:-}" ] && [ -f "$LOOM_SKILLS/skills/loom-benchmark/scripts/gates.sh" ] || die "set LOOM_SKILLS to a loom-skills checkout"
 [ -n "${LLAMACPP_DIR:-}" ] || die "set LLAMACPP_DIR (llama-server for the reference outputs)"
+# loom-skills runs its gates with $LOOM_ROOT/.tools/{bin,Scripts}/python (default $HOME/loom); check it before serve_as stops live
+# (HRX-like E1055: unset here, the gates stopped live, served the candidate and failed on every python call with exit 2)
+export LOOM_ROOT=${LOOM_ROOT:-$HOME/loom}
+[ -x "$LOOM_ROOT/.tools/bin/python" ] || [ -x "$LOOM_ROOT/.tools/Scripts/python" ] || die "set LOOM_ROOT: loom-skills runs its gates with $LOOM_ROOT/.tools/bin/python, which is missing"
 G=$(realpath "$KIT_REF_GGUF") || die "no reference GGUF $KIT_REF_GGUF"
 trap 'bash $LSK/common/serve_as.sh $KIT --restore' EXIT
 bash "$LSK/common/serve_as.sh" "$KIT" "$p" || exit 1
