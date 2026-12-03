@@ -271,7 +271,9 @@ SECTION_SWITCHES = {"GEMM_TESTS": "1", "L17_TESTS": "1", "DRAFTER_TESTS": "1", "
 NOT_SECTION_SWITCHES = {"KTEST_KERNELS": "the selection (scope_record names it)", "KTEST_HEADS_SFX": "a child run's file suffix",
                         "KTEST_KEEP": "runner cleanup", "KTEST_BASE": "common/ktest.sh base re-run",
                         "KTEST_CHANGED": "common/ktest.sh selection input", "KTEST_SCOPE_OK": "HRX-like verdict admission",
-                        "KTEST_NEG_REWORK": "HRX-like verdict"}
+                        "KTEST_NEG_REWORK": "HRX-like verdict",
+                        "KTEST_F2N_REF": "adds the f2n_eq bit-identity cases against a reference program; drops none (HRX-like E1047: q555 r2 "
+                                         "passed 385 / 385 and was refused as 'subset')"}
 
 
 def scope_record(env, kept, generated):

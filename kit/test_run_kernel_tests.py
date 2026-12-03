@@ -265,6 +265,8 @@ class Prune(unittest.TestCase):
         full = ks.scope_record({}, 5, 5)
         self.assertEqual(full, {"scope": "full", "cases": 5, "generated": 5})
         self.assertEqual(ks.scope_record({"FLASH_TESTS": "1", "GEMM_TESTS": "1", "L17_VSPLIT_TESTS": ""}, 5, 5)["scope"], "full")
+        # an additive input is no selection (HRX-like E1047: KTEST_F2N_REF read 'unknown section switch' and q555's clean run was refused)
+        self.assertEqual(ks.scope_record({"KTEST_F2N_REF": "/x/llm.loom"}, 7, 7)["scope"], "full")
         for env, why in (({"KTEST_KERNELS": "g_b,g_a"}, ["KTEST_KERNELS=g_a,g_b"]), ({"KTEST_KERNELS": ""}, ["KTEST_KERNELS="]),
                          ({"SPLIT_VZERO_TESTS": "0"}, ["SPLIT_VZERO_TESTS=0"]), ({"FLASH_TESTS": "yes"}, ["FLASH_TESTS=yes"]),
                          ({"L17_VSPLIT_TESTS": "1"}, ["L17_VSPLIT_TESTS=1"]), ({"KTEST_GEMM_ERR": "1"}, ["KTEST_GEMM_ERR=1"]),
