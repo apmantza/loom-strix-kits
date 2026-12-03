@@ -10,6 +10,9 @@ p=$(lsk_pkg "${2:?package}"); OUT=$(realpath -m "${3:?out dir}"); mkdir -p "$OUT
 # loom-skills runs its gates with $LOOM_ROOT/.tools/{bin,Scripts}/python (default $HOME/loom); check it before serve_as stops live
 # (HRX-like E1055: unset here, the gates stopped live, served the candidate and failed on every python call with exit 2)
 export LOOM_ROOT=${LOOM_ROOT:-$HOME/loom}
+# loom-skills stops and restarts the server on PORT (llama.cpp fill, spec gate) and writes the new pid under LOOM_SERVE_STATE; it must be
+# $STATE, where lsk_stop looks, or the restore leaves the restarted candidate on the port (HRX-like E1055; default $HOME/.cache/loom-serve)
+export LOOM_SERVE_STATE=$STATE
 [ -x "$LOOM_ROOT/.tools/bin/python" ] || [ -x "$LOOM_ROOT/.tools/Scripts/python" ] || die "set LOOM_ROOT: loom-skills runs its gates with $LOOM_ROOT/.tools/bin/python, which is missing"
 G=$(realpath "$KIT_REF_GGUF") || die "no reference GGUF $KIT_REF_GGUF"
 trap 'bash $LSK/common/serve_as.sh $KIT --restore' EXIT
