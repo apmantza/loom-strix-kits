@@ -179,7 +179,10 @@ kernels for Qwen3.8-27B, Flash Next and DeepSeek-V4 Flash, serves Loom packages 
 compare it on equal work and power), TensorFold (github.com/ashhart/TensorFold, Apache-2.0: CUDA, Metal
 and a HIP backend with kernel cost tables measured on gfx1151 (zig/src/hip/tuning/gfx1151.zon); GDN, attention and drafter paths for a
 Qwen3.8 hybrid), Unsloth (github.com/unslothai/unsloth: the library is Apache-2.0, its Studio is AGPL-3.0, so ideas only from studio/;
-Studio serves GGUFs through llama.cpp with per-model launch tuning, e.g. micro-batch and MoE expert placement for Inkling 2), vLLM and
+Studio serves GGUFs through llama.cpp with per-model launch tuning, e.g. micro-batch and MoE expert placement for Inkling 2), Radiance
+(codeberg.org/StillDeadcode/radiance, Apache-2.0, C++/HIP: its libhalo is a gfx1151-only kernel library with QSA, PLE, hyper-connection,
+GDN, MoE and router kernels for the Qwen4 family; docs/QSA.md states QSA's exactness rules), fa4-amd (github.com/qnguyen3/fa4-amd, MIT:
+FlashAttention for RDNA4 in FlyDSL; its fused split-KV combine is an atomic-ticket last-workgroup merge), vLLM and
 SGLang, and loom-fun/loom-skills' knowledge base.
 Read a closed-licence engine for technique notes only, never derived code. Give each surveyor the measured diagnosis
 (ablation numbers, register/LDS budget) and ask for file:line evidence plus any measured numbers; spot-check the key
